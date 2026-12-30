@@ -2,6 +2,9 @@
   --bg: #0c101c;
   --panel: rgba(20, 27, 45, 0.9);
   --border: rgba(120, 160, 220, 0.22);
+  --control-border: #738ab3;
+  --control-border-hover: #97b0db;
+  --track-bg: #10182b;
   --ink: #eef4ff;
   --muted: #93a4c8;
   --cyan: #38e8ff;
@@ -60,11 +63,18 @@ body {
 .level-select {
   background: #161f36;
   color: var(--ink);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   padding: 6px 10px;
   font-size: 0.88rem;
   font-weight: 600;
+}
+
+.level-select:hover,
+.level-select:focus-visible {
+  border-color: var(--control-border-hover);
+  outline: 2px solid var(--control-border-hover);
+  outline-offset: 1px;
 }
 
 .telemetry-strip {
@@ -93,7 +103,7 @@ body {
 
 .btn {
   appearance: none;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   background: #19233d;
   color: var(--ink);
   border-radius: 8px;
@@ -105,6 +115,13 @@ body {
 
 .btn:hover {
   background: #243357;
+  border-color: var(--control-border-hover);
+}
+
+.btn:focus-visible {
+  border-color: var(--control-border-hover);
+  outline: 2px solid var(--control-border-hover);
+  outline-offset: 1px;
 }
 
 .btn-primary {
@@ -155,9 +172,10 @@ body {
 }
 
 .bar-track {
-  height: 8px;
+  height: 10px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--track-bg);
+  border: 1px solid var(--control-border);
   overflow: hidden;
 }
 
@@ -187,12 +205,15 @@ body {
   gap: 10px;
 }
 
-.legend-dot {
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legend-swatch {
   display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  margin-right: 4px;
+  flex-shrink: 0;
   vertical-align: middle;
 }
 

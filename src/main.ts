@@ -26,6 +26,16 @@ declare global {
 const levels = getAllLevels();
 let activeLevel = levels[0];
 
+function renderLegendSwatch(condKey: string, spec: (typeof CONDITION_SPECS)[keyof typeof CONDITION_SPECS]): string {
+  const strokeWidth = Math.min(spec.widthPx, 7);
+  const lineCap = spec.dashPattern.length > 0 ? 'butt' : 'round';
+  const dashAttr = spec.dashPattern.length > 0 ? ` stroke-dasharray="${spec.dashPattern.join(' ')}"` : '';
+  const centerRail = spec.centerLine
+    ? '<line x1="2" y1="6" x2="32" y2="6" stroke="#e6fcff" stroke-width="1.8" stroke-linecap="round" />'
+    : '';
+  return `<svg class="legend-swatch" data-condition="${condKey}" width="34" height="12" viewBox="0 0 34 12" aria-hidden="true" focusable="false"><line x1="1" y1="6" x2="33" y2="6" stroke="${spec.color}" stroke-width="${strokeWidth}" stroke-linecap="${lineCap}"${dashAttr} />${centerRail}</svg>`;
+}
+
 const app = document.getElementById('app')!;
 app.innerHTML = `
   <div class="app-layout">
@@ -65,10 +75,10 @@ app.innerHTML = `
           </div>
         </div>
         <div class="legend-card">
-          ${Object.values(CONDITION_SPECS)
+          ${Object.entries(CONDITION_SPECS)
             .map(
-              (s) =>
-                `<span><i class="legend-dot" style="background:${s.color}"></i>${s.label} ${Math.round(s.defaultSpeedMps * 3.6)}km/h</span>`
+              ([key, s]) =>
+                `<span class="legend-item">${renderLegendSwatch(key, s)}${s.label} ${Math.round(s.defaultSpeedMps * 3.6)}km/h</span>`
             )
             .join('')}
         </div>
@@ -196,6 +206,7 @@ window.__GREENWAVE_LAB__ = {
   loadLevel: (id: string) => {
     const found = findLevelById(id);
     if (!found) return false;
+    if (resultDialog.open) resultDialog.close();
     activeLevel = found;
     game.loadLevel(activeLevel);
     updateLevelMetaUI();
