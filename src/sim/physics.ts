@@ -128,10 +128,103 @@ export interface EdgeTraversalOutcome {
   samples: Array<{ t: number; x: number; y: number; speed: number }>;
 }
 
+export interface SegmentStepState {
+  t: number;
+  pos: number;
+  speed: number;
+  waitingAtRed: boolean;
+  launchDelayRemaining: number;
+  stopPenaltySec: number;
+  stoppedAtRed: boolean;
+}
+
+export interface SegmentStepEvents {
+  justStoppedAtRed: boolean;
+  arrived: boolean;
+  greenWave: boolean;
+}
+
+/**
+ * Single source-of-truth deterministic vehicle step shared by live gameplay,
+ * AutoCab rival, optimal solver, and headless replay verification.
+ */
+export function stepSegmentPhysics(
+  state: SegmentStepState,
+  edge: RoadEdge,
+  toNode: RoadNode,
+  dist: number,
+  dt: number,
+  opts: { speedFactor?: number; coastHeld?: boolean } = {}
+): SegmentStepEvents {
+  const speedFactor = opts.speedFactor ?? 1.0;
+  const coastHeld = opts.coastHeld ?? false;
+  let justStoppedAtRed = false;
+
+  state.t += dt;
+
+  if (state.launchDelayRemaining > 0) {
+    state.launchDelayRemaining = Math.max(0, state.launchDelayRemaining - dt);
+    state.stopPenaltySec += dt;
+    state.speed = 0;
+    return { justStoppedAtRed: false, arrived: false, greenWave: false };
+  }
+
+  const limit = getEffectiveSpeedLimit(edge, state.t) * speedFactor;
+  const rem = dist - state.pos;
+  let targetSpeed = coastHeld ? Math.max(VEHICLE_PHYSICS.minCruiseSpeedMps, limit * 0.45) : limit;
+
+  if (toNode.signal) {
+    const sig = getSignalState(toNode.signal, state.t);
+    const stopDist = (state.speed * state.speed) / (2 * VEHICLE_PHYSICS.comfortDecelMps2) + 4.0;
+    if (!sig.isGreen && rem <= stopDist) {
+      targetSpeed = 0;
+    }
+  }
+
+  if (state.speed < targetSpeed) {
+    state.speed = Math.min(targetSpeed, state.speed + VEHICLE_PHYSICS.maxAccelMps2 * dt);
+  } else if (state.speed > targetSpeed) {
+    const decel = targetSpeed === 0 ? VEHICLE_PHYSICS.comfortDecelMps2 : VEHICLE_PHYSICS.coastDecelMps2;
+    state.speed = Math.max(targetSpeed, state.speed - decel * dt);
+  }
+
+  state.pos += state.speed * dt;
+
+  // Enforce red-light stop zone right before intersection (covers both full stop at stop line and creeping to line)
+  if (toNode.signal && (state.pos >= dist - 2.5 || (dist - state.pos <= 5.0 && state.speed <= 0.35))) {
+    const sig = getSignalState(toNode.signal, state.t);
+    if (!sig.isGreen) {
+      if (!state.waitingAtRed) {
+        state.waitingAtRed = true;
+        state.stoppedAtRed = true;
+        justStoppedAtRed = true;
+      }
+      state.speed = 0;
+      if (state.pos > dist - 2.5) {
+        state.pos = Math.max(0, dist - 2.5);
+      }
+      state.stopPenaltySec += dt;
+      return { justStoppedAtRed, arrived: false, greenWave: false };
+    } else if (state.waitingAtRed) {
+      state.waitingAtRed = false;
+      state.launchDelayRemaining = VEHICLE_PHYSICS.stopLaunchDelaySec;
+      state.speed = 0;
+      return { justStoppedAtRed: false, arrived: false, greenWave: false };
+    }
+  }
+
+  if (state.pos >= dist) {
+    state.pos = dist;
+    const greenWave = Boolean(toNode.signal) && !state.stoppedAtRed && state.speed >= 7.0;
+    return { justStoppedAtRed, arrived: true, greenWave };
+  }
+
+  return { justStoppedAtRed, arrived: false, greenWave: false };
+}
+
 /**
  * Deterministic physics integrator for traversing one directed road segment.
- * Models real acceleration from stop, speed-limit compliance, red-light stopping
- * + launch delay, and optional smart coasting to glide through a turning green light.
+ * Uses the exact same stepSegmentPhysics() kernel as live player driving.
  */
 export function simulateEdgeTraversal(
   fromNode: RoadNode,
@@ -143,101 +236,62 @@ export function simulateEdgeTraversal(
 ): EdgeTraversalOutcome {
   const dist = edgeLengthMeters(fromNode, toNode);
   const speedFactor = opts.speedFactor ?? 1.0;
-  const smartCoast = opts.smartCoast ?? false;
+  const coastHeld = opts.smartCoast ?? false;
   const recordSamples = opts.recordSamples ?? false;
 
   const dt = 0.05;
-  let t = entryTimeSec;
-  let v = entrySpeedMps;
-  let pos = 0;
-  let stoppedAtRed = false;
-  let stopPenaltySec = 0;
+  const state: SegmentStepState = {
+    t: entryTimeSec,
+    pos: 0,
+    speed: entrySpeedMps,
+    waitingAtRed: false,
+    launchDelayRemaining: 0,
+    stopPenaltySec: 0,
+    stoppedAtRed: false
+  };
   const samples: Array<{ t: number; x: number; y: number; speed: number }> = [];
 
   if (recordSamples) {
-    samples.push({ t, x: fromNode.x, y: fromNode.y, speed: v });
+    samples.push({ t: state.t, x: fromNode.x, y: fromNode.y, speed: state.speed });
   }
 
   let sampleAcc = 0;
   let guard = 0;
-  while (pos < dist && guard < 4000) {
+  let greenWave = false;
+  let arrived = false;
+  while (guard < 6000) {
     guard++;
-    const limit = getEffectiveSpeedLimit(edge, t) * speedFactor;
-    const rem = dist - pos;
-    let targetSpeed = limit;
-
-    if (toNode.signal) {
-      const sig = getSignalState(toNode.signal, t);
-      const stopDist = (v * v) / (2 * VEHICLE_PHYSICS.comfortDecelMps2) + 4.0;
-      const etaAtCurrent = rem / Math.max(v, 3.0);
-
-      if (!sig.isGreen) {
-        if (smartCoast && sig.timeUntilGreenSec < etaAtCurrent + 2.8 && rem > 12) {
-          // Gently modulate cruise speed so we glide into the intersection right as green starts
-          const idealSpeed = rem / Math.max(sig.timeUntilGreenSec + 0.15, 0.25);
-          targetSpeed = Math.min(limit, Math.max(VEHICLE_PHYSICS.minCruiseSpeedMps, idealSpeed));
-        } else if (rem <= stopDist) {
-          targetSpeed = 0;
-        }
-      } else if (sig.phaseRemainingSec < etaAtCurrent && rem <= stopDist + 8) {
-        // Light will turn red before we clear it
-        if (smartCoast && rem > 14) {
-          targetSpeed = Math.min(limit, Math.max(VEHICLE_PHYSICS.minCruiseSpeedMps, rem / (sig.phaseRemainingSec + toNode.signal.redSec + 0.2)));
-        } else if (rem <= stopDist) {
-          targetSpeed = 0;
-        }
-      }
-    }
-
-    if (v < targetSpeed) {
-      v = Math.min(targetSpeed, v + VEHICLE_PHYSICS.maxAccelMps2 * dt);
-    } else if (v > targetSpeed) {
-      const decel = targetSpeed === 0 ? VEHICLE_PHYSICS.comfortDecelMps2 : VEHICLE_PHYSICS.coastDecelMps2;
-      v = Math.max(targetSpeed, v - decel * dt);
-    }
-
-    pos += v * dt;
-    t += dt;
-
-    // Stopped at red light right before intersection
-    if (toNode.signal && pos >= dist - 2.5) {
-      const sig = getSignalState(toNode.signal, t);
-      if (!sig.isGreen) {
-        stoppedAtRed = true;
-        const waitSec = sig.timeUntilGreenSec + VEHICLE_PHYSICS.stopLaunchDelaySec;
-        stopPenaltySec += waitSec + 2.2; // wait + launch + re-acceleration momentum loss
-        t += waitSec;
-        v = 0;
-        pos = dist;
-        if (recordSamples) {
-          samples.push({ t, x: toNode.x, y: toNode.y, speed: 0 });
-        }
-        break;
-      }
-    }
-
+    const ev = stepSegmentPhysics(state, edge, toNode, dist, dt, { speedFactor, coastHeld });
     if (recordSamples) {
       sampleAcc += dt;
-      if (sampleAcc >= 0.25 || pos >= dist) {
+      if (sampleAcc >= 0.25 || ev.arrived) {
         sampleAcc = 0;
-        const ratio = Math.min(1, pos / Math.max(dist, 0.001));
+        const ratio = Math.min(1, state.pos / Math.max(dist, 0.001));
         samples.push({
-          t,
+          t: state.t,
           x: fromNode.x + (toNode.x - fromNode.x) * ratio,
           y: fromNode.y + (toNode.y - fromNode.y) * ratio,
-          speed: v
+          speed: state.speed
         });
       }
     }
+    if (ev.arrived) {
+      arrived = true;
+      greenWave = ev.greenWave;
+      break;
+    }
   }
 
-  const greenWave = Boolean(toNode.signal) && !stoppedAtRed && v >= 7.5;
+  if (!arrived) {
+    throw new Error(`Segment traversal ${fromNode.id}->${toNode.id} did not finish within step budget`);
+  }
+
   return {
-    exitTimeSec: t,
-    exitSpeedMps: v,
-    stoppedAtRed,
+    exitTimeSec: state.t,
+    exitSpeedMps: state.speed,
+    stoppedAtRed: state.stoppedAtRed,
     greenWave,
-    stopPenaltySec,
+    stopPenaltySec: state.stopPenaltySec,
     samples
   };
 }

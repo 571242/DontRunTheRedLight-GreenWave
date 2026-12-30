@@ -4,24 +4,36 @@
 
 ---
 
+## 0. 架构演进自由（最高原则！）
+- **当前代码只是临时起跑基底，绝不是固定不变的底座！**
+- 只要守住核心玩法目标与受保护裁判底线，**明确授权你自由重构、替换、拆分或重写 `src/` 下的任何实现（包含 `src/sim/`、`src/engine/`、`src/levels/`、`src/main.ts`、`src/styles.css` 及任意新建模块）**。
+- 欢迎提交**独立的架构、物理、AI 或渲染重构 PR**（例如升级更聪明的无人车导航、时间依赖求解器、Canvas/WebGL 雨夜光影或全新操控手感）。
+- **需要引入新开源 npm 依赖时**：请单独提交仅改 `package.json` / `package-lock.json` 的 PR（自动打 `dependency-review` + `needs-human` 等待人工审核供应链，合入后后续 `src/**` 即可全自动合并）。
+- **不可触碰的防作弊红线**：严禁为过测试而削弱无人驾驶对手（`autoCabSpeedFactor >= 0.90`）、消除红灯起步损耗（`stopLaunchDelaySec >= 0.6`）、修改受保护 `tests/` / `scripts/` / `.github/` 裁判，或删除既有基准关卡。
+
+---
+
 ## 1. 核心铁律：绝不打磨平庸底座！
-- **每关必须经得起数学平衡检验**：`npm run test:balance` 会用与实机完全一致的物理引擎跑三组仿真（无人车对手 `T_auto`、无脑最短路 `T_naive`、玩家理论最优绕路/卡绿波 `T_opt`）。
-  - 必须满足 `T_opt` 跑赢 `T_auto` 至少 **5%**（确保可赢）；
-  - 必须满足 `T_opt` 跑赢无脑最短路 `T_naive` 至少 **6%**（确保绕路/卡绿波真有策略价值，严禁“闭眼直走就能赢”的水关！）。
+- **每关必须经得起统一内核与真实完赛检验**：
+  - 求解器、无人车对手与玩家实玩共用同一套确定性物理内核（`stepSegmentPhysics`）。
+  - 受保护裁判测试 `npm run test:balance` 独立复核：玩家可复现的最优路线必须跑赢无人车对手 **≥ 5%**，且跑赢无脑最短路 **≥ 6%**。
+  - Playwright `npm run test:browser` 会在真实浏览器里将每一关**完整跑至终点**，硬断言 `finished === true && won === true` 且 0 报错 / 0 资源 404。
 - **低级到高级视野递进**：
   - `difficulty 1–2`：全图可见（`visibilityRadiusM: null`），展示倒计时与路况预测，练路线统筹；
-  - `difficulty 3–5`：视野逐步收窄（`visibilityRadiusM <= 260m`，高阶可压至 `110–150m`），迫使玩家边开边根据前方新扫出的路况实时变道！
-- **反沉没成本**：若发现某个玩法或关卡不够爽、策略单一，不要只微调配色或按钮圆角——请大胆设计更具张力的路网结构、新路况机制、视听反馈或新挑战关卡！
+  - `difficulty 3–5`：视野逐步收窄（`80m <= visibilityRadiusM <= 260m`，高阶可压至 `110–150m`），迫使玩家边开边根据前方新扫出的路况实时变道！
+- **反沉没成本**：若发现某个玩法或关卡不够爽、策略单一，不要只微调配色或按钮圆角——请大胆重构核心机制、路网结构、新路况、视听反馈或新挑战关卡！
 
-## 2. 安全自动合并边界
-- **安全自动合并路径**（CI + 平衡门禁 + 浏览器冒烟全绿后自动合入 `main` 并部署 Pages）：
-  - `src/levels/l*.ts`（自动发现，无需改路由！新增关卡只需放一个 `lXX_<name>.ts`）
-  - `src/engine/**`、`src/main.ts`、`src/styles.css`（允许不断打磨画面质感、霓虹雨夜特效、音效、交互手感、回放对比与 HUD 信息传达！）
+---
+
+## 2. 自动合并白名单与人工审核边界
+- **可自动合并路径**（CI + 平衡/裁判门禁 + 全赛程浏览器冒烟全绿后自动合入 `main` 并部署 Pages）：
+  - **`src/**`**（全部游戏源码，包含 `src/levels/**`、`src/sim/**`、`src/engine/**`、`src/main.ts`、`src/styles.css`，排除 `*.test.*`/`*.spec.*`）
   - `docs/**`
-- **受保护核心路径**（改动会打 `needs-human` 等待人工复核）：
-  - `src/sim/`（物理起停损耗公式与平衡求解器）
-  - `tests/`、`scripts/`、`.github/`、`AGENTS.md`、`package.json`
+- **人工审核边界（`needs-human` / `dependency-review`）**：
+  - `.github/**`、`tests/**`、`scripts/**`、`AGENTS.md`、`index.html`、`package.json`、`package-lock.json`、`vite.config.*`、`tsconfig*.json`。
+
+---
 
 ## 3. 提交前必检
-1. `npm run check`（`tsc` + `test:balance` 平衡求解门禁 + `vite build`）
-2. `npm run test:browser`（Playwright 实机渲染 + 0 报错 + 自动寻路跑图校验）
+1. `npm run check`（`tsc` + `test:balance` 独立裁判与物理不变量门禁 + `vite build`）
+2. `npm run test:browser`（Playwright 真实完整跑赛至终点 + 胜利断言 + 0 报错 / 0 资源 404）

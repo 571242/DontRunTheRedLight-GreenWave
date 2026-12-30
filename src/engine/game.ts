@@ -6,11 +6,13 @@ import {
   getEffectiveSpeedLimit,
   getNodeMap,
   getOutgoingEdges,
-  getSignalState
+  getSignalState,
+  stepSegmentPhysics
 } from '../sim/physics';
 import { computeAutonomousRivalRun, evaluateLevelBalance } from '../sim/solver';
 import type { LevelBalanceReport, LevelSpec, RoadEdge, RoadNode, RouteSimulationResult } from '../sim/types';
 import { GameAudio } from './audio';
+import { AtmosphereFx } from './fx';
 
 export interface LiveTelemetry {
   elapsedSec: number;
@@ -48,70 +50,11 @@ interface FloatingPopup {
   age: number;
 }
 
-interface TrailRingBuffer {
-  x: Float32Array;
-  y: Float32Array;
-  braking: Uint8Array;
-  head: number;
-  count: number;
-  sampleAcc: number;
-  decayAcc: number;
-}
-
-interface RainDrop {
-  nx: number;
-  ny: number;
-  speedMul: number;
-  lenMul: number;
-  alphaMul: number;
-}
-
-interface SpeedLine {
-  angle: number;
-  phase: number;
-  speedMul: number;
-  lengthMul: number;
-  width: number;
-}
-
-const TRAIL_CAPACITY = 36;
-const MAX_RAIN_DROPS = 180;
-const SPEED_LINE_COUNT = 32;
-
-function createTrailBuffer(capacity: number): TrailRingBuffer {
-  return {
-    x: new Float32Array(capacity),
-    y: new Float32Array(capacity),
-    braking: new Uint8Array(capacity),
-    head: 0,
-    count: 0,
-    sampleAcc: 0,
-    decayAcc: 0
-  };
-}
-
-function resetTrailBuffer(buf: TrailRingBuffer): void {
-  buf.head = 0;
-  buf.count = 0;
-  buf.sampleAcc = 0;
-  buf.decayAcc = 0;
-}
-
-function pushTrailPoint(buf: TrailRingBuffer, wx: number, wy: number, braking: boolean): void {
-  const cap = buf.x.length;
-  buf.x[buf.head] = wx;
-  buf.y[buf.head] = wy;
-  buf.braking[buf.head] = braking ? 1 : 0;
-  buf.head = (buf.head + 1) % cap;
-  if (buf.count < cap) {
-    buf.count++;
-  }
-}
-
 export class GreenWaveGame {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private audio = new GameAudio();
+  private fx = new AtmosphereFx();
   private level: LevelSpec;
   private nodeMap: Map<string, RoadNode>;
   private rivalRun: RouteSimulationResult;
@@ -131,7 +74,9 @@ export class GreenWaveGame {
   private queuedNextNodeId: string | null = null;
   private launchDelayRemaining = 0;
   private waitingAtRed = false;
+  private segmentStoppedAtRed = false;
   private coastHeld = false;
+  private autoCoast = false;
   private finished = false;
   private won: boolean | null = null;
 
@@ -148,14 +93,11 @@ export class GreenWaveGame {
   private scale = 1;
   private offsetX = 0;
   private offsetY = 0;
+  private effScale = 1;
+  private effOffsetX = 0;
+  private effOffsetY = 0;
   private popups: FloatingPopup[] = [];
   private animTimeSec = 0;
-  private prevSpeedMps = 0;
-  private speedLineIntensity = 0;
-  private playerTrail: TrailRingBuffer = createTrailBuffer(TRAIL_CAPACITY);
-  private rivalTrail: TrailRingBuffer = createTrailBuffer(TRAIL_CAPACITY);
-  private rainDrops: RainDrop[] = [];
-  private speedLines: SpeedLine[] = [];
   private rafId = 0;
   private lastTs = 0;
   private disposed = false;
@@ -176,45 +118,14 @@ export class GreenWaveGame {
     this.nodeMap = getNodeMap(level);
     this.rivalRun = computeAutonomousRivalRun(level);
     this.balance = evaluateLevelBalance(level);
+    this.fx.configureLevel(level);
+    this.audio.configureLevel(level.difficulty, level.visibilityRadiusM !== null);
 
-    this.initVisualPools();
     this.reset();
     this.bindEvents();
     this.handleResize();
     this.lastTs = performance.now();
     this.loop(this.lastTs);
-  }
-
-  private initVisualPools(): void {
-    // Deterministic pre-allocated raindrop pool (reused across resize/reset)
-    this.rainDrops = new Array<RainDrop>(MAX_RAIN_DROPS);
-    let seed = 1337;
-    const rand = (): number => {
-      seed = (seed * 16807) % 2147483647;
-      return (seed - 1) / 2147483646;
-    };
-    for (let i = 0; i < MAX_RAIN_DROPS; i++) {
-      this.rainDrops[i] = {
-        nx: rand(),
-        ny: rand(),
-        speedMul: 0.78 + rand() * 0.48,
-        lenMul: 0.72 + rand() * 0.6,
-        alphaMul: 0.55 + rand() * 0.45
-      };
-    }
-
-    // Pre-allocated edge speed-line pool for green-wave combos
-    this.speedLines = new Array<SpeedLine>(SPEED_LINE_COUNT);
-    for (let i = 0; i < SPEED_LINE_COUNT; i++) {
-      const baseAngle = (i / SPEED_LINE_COUNT) * Math.PI * 2;
-      this.speedLines[i] = {
-        angle: baseAngle + (rand() - 0.5) * 0.14,
-        phase: rand(),
-        speedMul: 0.75 + rand() * 0.6,
-        lengthMul: 0.75 + rand() * 0.55,
-        width: 1.2 + rand() * 1.4
-      };
-    }
   }
 
   public getAudio(): GameAudio {
@@ -230,6 +141,8 @@ export class GreenWaveGame {
     this.nodeMap = getNodeMap(level);
     this.rivalRun = computeAutonomousRivalRun(level);
     this.balance = evaluateLevelBalance(level);
+    this.fx.configureLevel(level);
+    this.audio.configureLevel(level.difficulty, level.visibilityRadiusM !== null);
     this.reset();
     this.computeTransform();
   }
@@ -246,7 +159,10 @@ export class GreenWaveGame {
     this.queuedNextNodeId = null;
     this.launchDelayRemaining = 0;
     this.waitingAtRed = false;
+    this.segmentStoppedAtRed = false;
     this.coastHeld = false;
+    this.autoCoast = false;
+    this.autoQueue = [];
     this.finished = false;
     this.won = null;
     this.playerPath = [this.level.originId];
@@ -257,12 +173,9 @@ export class GreenWaveGame {
     this.playerX = origin.x;
     this.playerY = origin.y;
     this.playerAngle = 0;
-    this.prevSpeedMps = 0;
-    this.speedLineIntensity = 0;
     this.popups = [];
-    resetTrailBuffer(this.playerTrail);
-    resetTrailBuffer(this.rivalTrail);
-    this.audio.silenceContinuous();
+    this.fx.reset();
+    this.audio.reset();
 
     // Auto-select first branch toward destination if there is only one outgoing edge
     const outs = this.getChoiceNodes(this.currentNodeId);
@@ -273,7 +186,12 @@ export class GreenWaveGame {
   }
 
   public getChoiceNodes(fromNodeId: string): Array<{ edge: RoadEdge; toNodeId: string; node: RoadNode }> {
-    const prevNodeId = this.playerPath.length >= 2 ? this.playerPath[this.playerPath.length - 2] : null;
+    const prevNodeId =
+      this.targetNodeId && fromNodeId === this.targetNodeId
+        ? this.currentNodeId
+        : this.playerPath.length >= 2
+          ? this.playerPath[this.playerPath.length - 2]
+          : null;
     const all = getOutgoingEdges(this.level, fromNodeId)
       .map((item) => ({ ...item, node: this.nodeMap.get(item.toNodeId)! }))
       .filter((x) => Boolean(x.node));
@@ -297,15 +215,26 @@ export class GreenWaveGame {
     return true;
   }
 
-  /** Programmatically follow a full node sequence (used by automated smoke tests or demo replay) */
+  /** Programmatically follow the solver's playable optimal route & coasting mode */
   public autoDriveOptimal(): void {
     if (this.balance.optimalPath.length < 2) return;
     this.reset();
+    this.autoCoast = this.balance.optimalUseCoast;
     this.autoQueue = this.balance.optimalPath.slice(1);
     const first = this.autoQueue.shift();
     if (first) this.chooseNextNode(first);
   }
   private autoQueue: string[] = [];
+
+  /** Deterministically advance simulation with fixed physics steps (for full-race verification) */
+  public advanceSimulation(totalSec: number, stepSec = 0.05): void {
+    const steps = Math.max(1, Math.ceil(totalSec / stepSec));
+    for (let i = 0; i < steps && !this.finished; i++) {
+      this.updatePhysics(stepSec);
+    }
+    this.render();
+    this.emitTelemetry();
+  }
 
   public getSnapshot(): Record<string, unknown> {
     return {
@@ -333,6 +262,7 @@ export class GreenWaveGame {
     this.edgeTotalM = Math.max(1, edgeLengthMeters(a, b));
     this.playerAngle = Math.atan2(b.y - a.y, b.x - a.x);
     this.waitingAtRed = false;
+    this.segmentStoppedAtRed = false;
   }
 
   private addPopup(x: number, y: number, text: string, color: string): void {
@@ -379,10 +309,30 @@ export class GreenWaveGame {
     this.scale = Math.min((w - padX * 2) / spanX, (h - padY * 2) / spanY);
     this.offsetX = (w - spanX * this.scale) * 0.5 - minX * this.scale;
     this.offsetY = (h - spanY * this.scale) * 0.5 - minY * this.scale;
+    this.syncEffectiveTransform();
   }
 
-  private toScreen(wx: number, wy: number): [number, number] {
-    return [wx * this.scale + this.offsetX, wy * this.scale + this.offsetY];
+  private syncEffectiveTransform(): void {
+    const zoom = this.fx.getCameraZoom();
+    if (zoom === 1) {
+      this.effScale = this.scale;
+      this.effOffsetX = this.offsetX;
+      this.effOffsetY = this.offsetY;
+      return;
+    }
+    const cx = (this.canvas.clientWidth || 960) * 0.5;
+    const cy = (this.canvas.clientHeight || 540) * 0.5;
+    this.effScale = this.scale * zoom;
+    this.effOffsetX = cx + (this.offsetX - cx) * zoom;
+    this.effOffsetY = cy + (this.offsetY - cy) * zoom;
+  }
+
+  private toScreen = (wx: number, wy: number): [number, number] => {
+    return [wx * this.effScale + this.effOffsetX, wy * this.effScale + this.effOffsetY];
+  };
+
+  private screenToWorld(sx: number, sy: number): [number, number] {
+    return [(sx - this.effOffsetX) / this.effScale, (sy - this.effOffsetY) / this.effScale];
   }
 
   private handleCanvasClick = (e: PointerEvent): void => {
@@ -391,15 +341,16 @@ export class GreenWaveGame {
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    const [wx, wy] = this.screenToWorld(sx, sy);
+    const maxWorldHitDist = 46 / Math.max(this.effScale, 0.001);
 
     const anchor = this.targetNodeId ?? this.currentNodeId;
     const choices = this.getChoiceNodes(anchor);
     let best: { toNodeId: string; dist: number } | null = null;
     for (const c of choices) {
-      const [nx, ny] = this.toScreen(c.node.x, c.node.y);
-      const d = Math.hypot(sx - nx, sy - ny);
-      if (d < 46 && (!best || d < best.dist)) {
-        best = { toNodeId: c.toNodeId, dist: d };
+      const dWorld = Math.hypot(wx - c.node.x, wy - c.node.y);
+      if (dWorld < maxWorldHitDist && (!best || dWorld < best.dist)) {
+        best = { toNodeId: c.toNodeId, dist: dWorld };
       }
     }
     if (best) {
@@ -413,11 +364,7 @@ export class GreenWaveGame {
     this.audio.unlock();
     if (e.code === 'Space') {
       e.preventDefault();
-      const wasCoasting = this.coastHeld;
       this.coastHeld = true;
-      if (!wasCoasting && !this.finished && !this.waitingAtRed && this.speedMps > 1.5) {
-        this.audio.playCoastCue();
-      }
       return;
     }
     if (e.code === 'KeyR') {
@@ -493,12 +440,8 @@ export class GreenWaveGame {
   private updatePhysics(dt: number): void {
     if (this.finished) return;
 
-    // Start clock once player picks first direction or is moving
-    if (this.targetNodeId || this.elapsedSec > 0) {
-      this.elapsedSec += dt;
-    }
-
     if (!this.targetNodeId || !this.activeEdge) {
+      if (this.elapsedSec > 0) this.elapsedSec += dt;
       this.speedMps = Math.max(0, this.speedMps - VEHICLE_PHYSICS.comfortDecelMps2 * dt);
       return;
     }
@@ -506,67 +449,48 @@ export class GreenWaveGame {
     const fromNode = this.nodeMap.get(this.currentNodeId)!;
     const toNode = this.nodeMap.get(this.targetNodeId)!;
 
-    if (this.launchDelayRemaining > 0) {
-      this.launchDelayRemaining = Math.max(0, this.launchDelayRemaining - dt);
-      this.stopPenaltySec += dt;
-      this.speedMps = 0;
-      return;
-    }
+    const segState = {
+      t: this.elapsedSec,
+      pos: this.edgeDistM,
+      speed: this.speedMps,
+      waitingAtRed: this.waitingAtRed,
+      launchDelayRemaining: this.launchDelayRemaining,
+      stopPenaltySec: this.stopPenaltySec,
+      stoppedAtRed: this.segmentStoppedAtRed
+    };
 
-    const limit = getEffectiveSpeedLimit(this.activeEdge, this.elapsedSec);
-    const rem = this.edgeTotalM - this.edgeDistM;
-    let targetSpeed = this.coastHeld ? Math.max(VEHICLE_PHYSICS.minCruiseSpeedMps, limit * 0.45) : limit;
+    const ev = stepSegmentPhysics(segState, this.activeEdge, toNode, this.edgeTotalM, dt, {
+      speedFactor: 1.0,
+      coastHeld: this.coastHeld || this.autoCoast
+    });
 
-    if (toNode.signal) {
-      const sig = getSignalState(toNode.signal, this.elapsedSec);
-      const stopDist = (this.speedMps * this.speedMps) / (2 * VEHICLE_PHYSICS.comfortDecelMps2) + 4.0;
-      if (!sig.isGreen && rem <= stopDist) {
-        targetSpeed = 0;
-      }
-    }
+    this.elapsedSec = segState.t;
+    this.edgeDistM = segState.pos;
+    this.speedMps = segState.speed;
+    this.waitingAtRed = segState.waitingAtRed;
+    this.launchDelayRemaining = segState.launchDelayRemaining;
+    this.stopPenaltySec = segState.stopPenaltySec;
+    this.segmentStoppedAtRed = segState.stoppedAtRed;
 
-    if (this.speedMps < targetSpeed) {
-      this.speedMps = Math.min(targetSpeed, this.speedMps + VEHICLE_PHYSICS.maxAccelMps2 * dt);
-    } else if (this.speedMps > targetSpeed) {
-      const decel = targetSpeed === 0 ? VEHICLE_PHYSICS.comfortDecelMps2 : VEHICLE_PHYSICS.coastDecelMps2;
-      this.speedMps = Math.max(targetSpeed, this.speedMps - decel * dt);
-    }
-
-    this.edgeDistM += this.speedMps * dt;
     const ratio = Math.min(1, this.edgeDistM / this.edgeTotalM);
     this.playerX = fromNode.x + (toNode.x - fromNode.x) * ratio;
     this.playerY = fromNode.y + (toNode.y - fromNode.y) * ratio;
 
-    // Check red light hold right at junction stop line
-    if (toNode.signal && this.edgeDistM >= this.edgeTotalM - 2.5) {
-      const sig = getSignalState(toNode.signal, this.elapsedSec);
-      if (!sig.isGreen) {
-        if (!this.waitingAtRed) {
-          this.waitingAtRed = true;
-          this.redStops++;
-          this.greenCombo = 0;
-          this.audio.playRedStop();
-          this.addPopup(toNode.x, toNode.y - 18, '红灯刹停！启动损耗', '#ff4d6d');
-        }
-        this.speedMps = 0;
-        this.edgeDistM = this.edgeTotalM - 2.5;
-        this.stopPenaltySec += dt;
-        return;
-      } else if (this.waitingAtRed) {
-        this.waitingAtRed = false;
-        this.launchDelayRemaining = VEHICLE_PHYSICS.stopLaunchDelaySec;
-        return;
-      }
+    if (ev.justStoppedAtRed) {
+      this.redStops++;
+      this.greenCombo = 0;
+      this.audio.playRedStop();
+      this.addPopup(toNode.x, toNode.y - 18, '红灯刹停！启动损耗', '#ff4d6d');
     }
 
     // Arrived at junction!
-    if (this.edgeDistM >= this.edgeTotalM) {
+    if (ev.arrived) {
       this.currentNodeId = this.targetNodeId;
       this.playerPath.push(this.currentNodeId);
       this.playerX = toNode.x;
       this.playerY = toNode.y;
 
-      if (toNode.signal && this.speedMps >= 7.0) {
+      if (ev.greenWave) {
         this.greenCombo++;
         this.totalGreenWaves++;
         this.audio.playGreenWave(this.greenCombo);
@@ -642,294 +566,27 @@ export class GreenWaveGame {
     return Math.hypot(wx - this.playerX, wy - this.playerY) <= this.level.visibilityRadiusM;
   }
 
-  private getRainStormFactor(): number {
-    const diffNorm = Math.max(0, Math.min(1, (this.level.difficulty - 1) / 4));
-    const fogBoost =
-      this.level.visibilityRadiusM === null
-        ? 0
-        : Math.max(0, Math.min(1, (260 - this.level.visibilityRadiusM) / 140));
-    return Math.min(1, diffNorm * 0.65 + fogBoost * 0.55);
-  }
-
-  private updateTrailBuffer(
-    buf: TrailRingBuffer,
-    wx: number,
-    wy: number,
-    moving: boolean,
-    braking: boolean,
-    dt: number,
-    intervalSec: number
-  ): void {
-    if (moving) {
-      buf.decayAcc = 0;
-      buf.sampleAcc += dt;
-      if (buf.sampleAcc >= intervalSec) {
-        buf.sampleAcc = 0;
-        if (buf.count > 0) {
-          const lastIdx = (buf.head - 1 + buf.x.length) % buf.x.length;
-          const distSq = (wx - buf.x[lastIdx]) ** 2 + (wy - buf.y[lastIdx]) ** 2;
-          if (distSq < 0.25) return;
-        }
-        pushTrailPoint(buf, wx, wy, braking);
-      }
-    } else if (buf.count > 0) {
-      buf.decayAcc += dt;
-      if (buf.decayAcc >= 0.045) {
-        buf.decayAcc = 0;
-        buf.count--;
-      }
-    }
-  }
-
-  private updateVisualEffects(dt: number): void {
-    this.animTimeSec += dt;
-
-    // Update raindrop normalized coordinates (zero allocations)
-    const storm = this.getRainStormFactor();
-    const activeDrops = Math.round(28 + storm * (MAX_RAIN_DROPS - 28));
-    const vyBase = 0.72 + storm * 0.82;
-    const vxBase = -vyBase * (0.2 + storm * 0.12);
-    for (let i = 0; i < activeDrops; i++) {
-      const drop = this.rainDrops[i];
-      drop.nx += vxBase * drop.speedMul * dt;
-      drop.ny += vyBase * drop.speedMul * dt;
-      if (drop.ny > 1.06) {
-        drop.ny -= 1.12;
-      }
-      if (drop.nx < -0.06) {
-        drop.nx += 1.12;
-      }
-    }
-
-    // Update vehicle taillight trails
-    const decelerating = this.speedMps < this.prevSpeedMps - 0.05;
-    const playerBraking = this.coastHeld || this.waitingAtRed || decelerating;
-    const playerMoving = !this.finished && this.speedMps > 0.35;
-    this.updateTrailBuffer(this.playerTrail, this.playerX, this.playerY, playerMoving, playerBraking, dt, 0.032);
-    this.prevSpeedMps = this.speedMps;
-
-    const rival = this.getRivalPositionAt(this.elapsedSec);
-    const rivalMoving = !this.finished && this.elapsedSec > 0.05 && rival.progress < 0.999;
-    this.updateTrailBuffer(this.rivalTrail, rival.x, rival.y, rivalMoving, false, dt, 0.035);
-
-    // Smoothly ramp green-wave edge speed lines (combo >= 2), decay rapidly on red-light stop
-    let targetSpeedLines = 0;
-    if (!this.finished && this.greenCombo >= 2 && this.speedMps > 2.0) {
-      const comboFactor = Math.min(1, (this.greenCombo - 1) / 3);
-      const speedFactor = Math.min(1, this.speedMps / 22);
-      targetSpeedLines = comboFactor * (0.45 + 0.55 * speedFactor);
-    }
-    const rate = targetSpeedLines > this.speedLineIntensity ? 5.5 : 11.0;
-    this.speedLineIntensity += (targetSpeedLines - this.speedLineIntensity) * Math.min(1, rate * dt);
-    if (this.speedLineIntensity < 0.005) {
-      this.speedLineIntensity = 0;
-    }
-  }
-
-  private renderSignalHalos(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
-    for (let i = 0; i < this.level.nodes.length; i++) {
-      const node = this.level.nodes[i];
-      if (!node.signal || !this.isVisible(node.x, node.y)) continue;
-      const [nx, ny] = this.toScreen(node.x, node.y);
-      const sig = getSignalState(node.signal, this.elapsedSec);
-      const pulse = 36 + Math.sin(this.animTimeSec * 3.1 + i * 1.37) * 5;
-      const grad = ctx.createRadialGradient(nx, ny, 3, nx, ny, pulse);
-      if (sig.isGreen) {
-        grad.addColorStop(0, 'rgba(50, 245, 154, 0.30)');
-        grad.addColorStop(0.45, 'rgba(50, 245, 154, 0.11)');
-        grad.addColorStop(1, 'rgba(50, 245, 154, 0)');
-      } else {
-        grad.addColorStop(0, 'rgba(255, 77, 109, 0.32)');
-        grad.addColorStop(0.45, 'rgba(255, 77, 109, 0.12)');
-        grad.addColorStop(1, 'rgba(255, 77, 109, 0)');
-      }
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(nx, ny, pulse, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  private renderTrail(
-    ctx: CanvasRenderingContext2D,
-    buf: TrailRingBuffer,
-    headWx: number,
-    headWy: number,
-    isPlayer: boolean
-  ): void {
-    if (buf.count < 1) return;
-    const cap = buf.x.length;
-    const startIdx = (buf.head - buf.count + cap) % cap;
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    for (let i = 0; i < buf.count; i++) {
-      const idx = (startIdx + i) % cap;
-      const axW = buf.x[idx];
-      const ayW = buf.y[idx];
-      let bxW: number;
-      let byW: number;
-      if (i + 1 < buf.count) {
-        const nextIdx = (startIdx + i + 1) % cap;
-        bxW = buf.x[nextIdx];
-        byW = buf.y[nextIdx];
-      } else {
-        bxW = headWx;
-        byW = headWy;
-      }
-
-      if (!isPlayer && !this.isVisible(axW, ayW) && !this.isVisible(bxW, byW)) {
-        continue;
-      }
-
-      const [ax, ay] = this.toScreen(axW, ayW);
-      const [bx, by] = this.toScreen(bxW, byW);
-      const t = (i + 1) / buf.count;
-      const fade = t * t;
-
-      if (isPlayer) {
-        const braking = buf.braking[idx] === 1 || this.coastHeld;
-        const r = 255;
-        const g = braking ? 38 : 96;
-        const b = braking ? 88 : 54;
-        const coreAlpha = fade * (braking ? 0.92 : 0.72);
-        const coreWidth = (braking ? 2.8 : 2.1) + t * (braking ? 5.0 : 3.8);
-
-        // Soft neon outer bloom
-        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${coreAlpha * 0.38})`;
-        ctx.lineWidth = coreWidth * 2.2;
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-
-        // Crisp inner neon core
-        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${coreAlpha})`;
-        ctx.lineWidth = coreWidth;
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-      } else {
-        const coreAlpha = fade * 0.7;
-        const coreWidth = 1.9 + t * 3.4;
-
-        ctx.strokeStyle = `rgba(208, 138, 255, ${coreAlpha * 0.35})`;
-        ctx.lineWidth = coreWidth * 2.1;
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-
-        ctx.strokeStyle = `rgba(208, 138, 255, ${coreAlpha})`;
-        ctx.lineWidth = coreWidth;
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
-  }
-
-  private renderRain(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    const storm = this.getRainStormFactor();
-    const activeDrops = Math.round(28 + storm * (MAX_RAIN_DROPS - 28));
-    const slantRatio = -(0.2 + storm * 0.12);
-    const baseLen = 11 + storm * 14;
-    const baseAlpha = 0.14 + storm * 0.22;
-
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineWidth = 1 + storm * 0.45;
-    for (let i = 0; i < activeDrops; i++) {
-      const drop = this.rainDrops[i];
-      const x = drop.nx * w;
-      const y = drop.ny * h;
-      const len = baseLen * drop.lenMul;
-      const dx = len * slantRatio;
-      const dy = len;
-      ctx.strokeStyle = `rgba(162, 214, 255, ${(baseAlpha * drop.alphaMul).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + dx, y + dy);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  private renderSpeedLines(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-    if (this.speedLineIntensity <= 0.005) return;
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const halfDiag = Math.hypot(cx, cy);
-    const motionRate = 1.6 + this.speedMps * 0.09;
-
-    ctx.save();
-    ctx.lineCap = 'round';
-    for (let i = 0; i < this.speedLines.length; i++) {
-      const line = this.speedLines[i];
-      const progress = (line.phase + this.animTimeSec * motionRate * line.speedMul) % 1;
-      const cos = Math.cos(line.angle);
-      const sin = Math.sin(line.angle);
-
-      // Keep lines strictly focused along the outer viewport edges
-      const outerR = halfDiag * (0.78 + progress * 0.28);
-      const len = (28 + this.speedLineIntensity * 58) * line.lengthMul;
-      const innerR = Math.max(halfDiag * 0.64, outerR - len);
-
-      const x1 = cx + cos * innerR;
-      const y1 = cy + sin * innerR;
-      const x2 = cx + cos * outerR;
-      const y2 = cy + sin * outerR;
-
-      const edgeFade = Math.sin(progress * Math.PI);
-      const alpha = this.speedLineIntensity * (0.28 + 0.5 * edgeFade);
-      const grad = ctx.createLinearGradient(x1, y1, x2, y2);
-      grad.addColorStop(0, 'rgba(56, 232, 255, 0)');
-      grad.addColorStop(0.55, `rgba(56, 232, 255, ${(alpha * 0.65).toFixed(3)})`);
-      grad.addColorStop(1, `rgba(120, 245, 255, ${alpha.toFixed(3)})`);
-
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = line.width * (0.85 + this.speedLineIntensity * 0.45);
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
   private render(): void {
     const ctx = this.ctx;
     const w = this.canvas.clientWidth || 960;
     const h = this.canvas.clientHeight || 540;
+    this.syncEffectiveTransform();
+    const checkVisible = (wx: number, wy: number): boolean => this.isVisible(wx, wy);
 
-    // Rain-slicked night asphalt backdrop
-    ctx.fillStyle = '#0f1422';
-    ctx.fillRect(0, 0, w, h);
+    // 1. Rain-slicked night backdrop, subtle grid, and parallax city blocks
+    this.fx.drawBackdropAndCity(ctx, w, h, this.toScreen, this.effScale);
 
-    // Subtle cyberpunk city grid
-    ctx.strokeStyle = 'rgba(110, 140, 195, 0.07)';
-    ctx.lineWidth = 1;
-    const gridStep = 44;
-    for (let x = 0; x < w; x += gridStep) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-    for (let y = 0; y < h; y += gridStep) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
+    // 2. Wet-asphalt signal reflections & expanding circular raindrop splashes
+    this.fx.drawWetSurfaceAndSplashes(ctx, this.level.nodes, this.elapsedSec, this.toScreen, checkVisible);
+
+    // 3. Rotating fog-of-war radar sweep beam (drawn beneath roads & signal badges for readability)
+    const [px, py] = this.toScreen(this.playerX, this.playerY);
+    if (this.level.visibilityRadiusM !== null) {
+      const rPx = this.level.visibilityRadiusM * this.effScale;
+      this.fx.drawRadarSweep(ctx, px, py, rPx);
     }
 
-    // Draw road edges (casings & condition strokes; speed badges drawn later above rain/glow)
+    // 4. Draw road edges (casings & condition strokes; speed badges drawn later above rain/glow)
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
       const b = this.nodeMap.get(edge.to);
@@ -964,15 +621,15 @@ export class GreenWaveGame {
       ctx.restore();
     }
 
-    // Wet-asphalt radial signal reflection halos beneath visible signals
-    this.renderSignalHalos(ctx);
+    // 5. Glowing vehicle taillight ribbons above asphalt, below nodes & vehicles
+    this.fx.drawTaillightTrails(ctx, this.toScreen, checkVisible);
 
     // Highlight next clickable branch choices
     const anchor = this.targetNodeId ?? this.currentNodeId;
     const choices = this.finished ? [] : this.getChoiceNodes(anchor);
     const choiceIds = new Set(choices.map((c) => c.toNodeId));
 
-    // Draw node choice rings & core circles
+    // 6. Draw node choice rings & core circles (signal countdowns & labels drawn in crisp pass above rain)
     for (const node of this.level.nodes) {
       const [nx, ny] = this.toScreen(node.x, node.y);
       const vis = this.isVisible(node.x, node.y);
@@ -1001,12 +658,8 @@ export class GreenWaveGame {
       ctx.stroke();
     }
 
-    // Draw fading neon taillight trails before vehicle bodies
+    // 7. Draw Autonomous Rival Car (AutoCab AI)
     const rival = this.getRivalPositionAt(this.elapsedSec);
-    this.renderTrail(ctx, this.rivalTrail, rival.x, rival.y, false);
-    this.renderTrail(ctx, this.playerTrail, this.playerX, this.playerY, true);
-
-    // Draw Autonomous Rival Car (AutoCab AI)
     if (this.isVisible(rival.x, rival.y)) {
       const [rx, ry] = this.toScreen(rival.x, rival.y);
       ctx.save();
@@ -1021,7 +674,6 @@ export class GreenWaveGame {
     }
 
     // Draw Player Taxi
-    const [px, py] = this.toScreen(this.playerX, this.playerY);
     ctx.save();
     ctx.translate(px, py);
     ctx.rotate(this.playerAngle);
@@ -1053,9 +705,9 @@ export class GreenWaveGame {
     }
     ctx.restore();
 
-    // Fog-of-war atmospheric radar ring on Lv.3+
+    // 8. Fog-of-war atmospheric outer darkness vignette & perimeter ring on Lv.3+
     if (this.level.visibilityRadiusM !== null) {
-      const rPx = this.level.visibilityRadiusM * this.scale;
+      const rPx = this.level.visibilityRadiusM * this.effScale;
       const fogGrad = ctx.createRadialGradient(px, py, rPx * 0.72, px, py, rPx * 1.12);
       fogGrad.addColorStop(0, 'rgba(10, 14, 24, 0)');
       fogGrad.addColorStop(1, 'rgba(10, 14, 24, 0.78)');
@@ -1071,11 +723,10 @@ export class GreenWaveGame {
       ctx.setLineDash([]);
     }
 
-    // Slanted rain streaks & green-wave edge speed lines (below tactical text/badges)
-    this.renderRain(ctx, w, h);
-    this.renderSpeedLines(ctx, w, h);
+    // 9. Foreground slanted rain streaks & combo radial speed lines (below tactical text/badges)
+    this.fx.drawForegroundAtmosphere(ctx, w, h, px, py);
 
-    // Crisp tactical readability pass: speed limit badges, signal countdowns, labels, popups
+    // 10. Crisp tactical readability pass: speed limit badges, signal countdowns, labels
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
       const b = this.nodeMap.get(edge.to);
@@ -1147,7 +798,7 @@ export class GreenWaveGame {
       ctx.restore();
     }
 
-    // Floating feedback popups
+    // 11. Floating feedback popups
     for (let i = this.popups.length - 1; i >= 0; i--) {
       const p = this.popups[i];
       p.age += 0.016;
@@ -1172,9 +823,35 @@ export class GreenWaveGame {
     const dt = Math.max(0, Math.min((ts - this.lastTs) / 1000, 0.05));
     this.lastTs = ts;
     this.updatePhysics(dt);
-    this.updateVisualEffects(dt);
-    const engineActive = !this.finished && !this.waitingAtRed && (this.targetNodeId !== null || this.speedMps > 0.2);
-    this.audio.updateEngine(this.speedMps, engineActive, this.coastHeld);
+    this.animTimeSec += dt;
+    const w = this.canvas.clientWidth || 960;
+    const h = this.canvas.clientHeight || 540;
+    const rival = this.getRivalPositionAt(this.elapsedSec);
+    this.fx.update({
+      dt,
+      width: w,
+      height: h,
+      playerX: this.playerX,
+      playerY: this.playerY,
+      playerAngle: this.playerAngle,
+      speedMps: this.speedMps,
+      rivalX: rival.x,
+      rivalY: rival.y,
+      rivalVisible: this.isVisible(rival.x, rival.y),
+      greenCombo: this.greenCombo,
+      coasting: this.coastHeld,
+      finished: this.finished,
+      elapsedSec: this.elapsedSec
+    });
+
+    this.audio.updateDrivingState({
+      speedMps: this.speedMps,
+      maxSpeedMps: CONDITION_SPECS.express.defaultSpeedMps,
+      coasting: this.coastHeld,
+      greenCombo: this.greenCombo,
+      active: Boolean(this.targetNodeId || this.elapsedSec > 0),
+      finished: this.finished
+    });
     this.render();
     this.emitTelemetry();
   };
@@ -1182,10 +859,11 @@ export class GreenWaveGame {
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
-    this.audio.dispose();
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     this.canvas.removeEventListener('pointerdown', this.handleCanvasClick);
+    this.fx.dispose();
+    this.audio.dispose();
   }
 }

@@ -6,9 +6,17 @@ import { CONDITION_SPECS } from './sim/physics';
 declare global {
   interface Window {
     __GREENWAVE_LAB__?: {
-      listLevels: () => Array<{ id: string; title: string; difficulty: number; visibilityRadiusM: number | null }>;
+      listLevels: () => Array<{
+        id: string;
+        title: string;
+        difficulty: number;
+        visibilityRadiusM: number | null;
+        destinationId: string;
+      }>;
       loadLevel: (id: string) => boolean;
+      reset: () => void;
       autoDriveOptimal: () => void;
+      advanceSimulation: (seconds: number) => void;
       getSnapshot: () => Record<string, unknown>;
       getBalanceReport: () => unknown;
     };
@@ -21,7 +29,7 @@ let activeLevel = levels[0];
 const app = document.getElementById('app')!;
 app.innerHTML = `
   <div class="app-layout">
-    <header class="top-bar">
+    <header class="top-bar" id="top-bar" data-storm="light">
       <div class="brand-group">
         <h1 class="brand-title">🚕 别闯红灯 · 绿波竞速</h1>
         <select class="level-select" id="level-select" aria-label="选择关卡">
@@ -32,6 +40,7 @@ app.innerHTML = `
         <button class="btn btn-sm" id="btn-mute" type="button">音效：开</button>
       </div>
       <div class="telemetry-strip" id="telemetry-strip" data-combo-tier="0">
+        <span class="metric-chip storm-chip" id="chip-storm">天气 <strong id="m-storm">细雨</strong></span>
         <span class="metric-chip">时间 <strong id="m-time">0.0s</strong></span>
         <span class="metric-chip" id="chip-speed">车速 <strong id="m-speed">0 km/h</strong></span>
         <span class="metric-chip" id="chip-combo" data-combo-tier="0">绿波连过 <strong id="m-combo">0</strong></span>
@@ -89,10 +98,12 @@ resultDialog.innerHTML = `
 document.body.appendChild(resultDialog);
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
+const topBar = document.getElementById('top-bar')!;
 const levelSelect = document.getElementById('level-select') as HTMLSelectElement;
 const telemetryStrip = document.getElementById('telemetry-strip') as HTMLElement;
 const chipSpeed = document.getElementById('chip-speed') as HTMLElement;
 const chipCombo = document.getElementById('chip-combo') as HTMLElement;
+const mStorm = document.getElementById('m-storm')!;
 const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
 const mCombo = document.getElementById('m-combo')!;
@@ -113,6 +124,12 @@ function updateLevelMetaUI(): void {
       : `视野：雷达迷雾 ${activeLevel.visibilityRadiusM}m · 临场预测 ${activeLevel.predictHorizonSec}s`;
   levelTip.textContent = activeLevel.tips;
   levelSelect.value = activeLevel.id;
+
+  const stormTier =
+    activeLevel.difficulty >= 4 ? 'heavy' : activeLevel.visibilityRadiusM !== null || activeLevel.difficulty >= 3 ? 'radar' : activeLevel.difficulty >= 2 ? 'moderate' : 'light';
+  topBar.dataset.storm = stormTier;
+  mStorm.textContent =
+    stormTier === 'heavy' ? '暴雨雷达' : stormTier === 'radar' ? '雨雾雷达' : stormTier === 'moderate' ? '夜雨' : '细雨';
 }
 
 const game = new GreenWaveGame(canvas, activeLevel, {
@@ -121,12 +138,14 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     mSpeed.textContent = `${t.speedKmh} km/h`;
     mCombo.textContent = `${t.greenCombo}`;
     mLoss.textContent = `${t.stopPenaltySec.toFixed(1)}s`;
-    const comboTier = String(Math.min(3, Math.max(0, t.greenCombo)));
+    const comboTier = t.finished ? '0' : String(Math.min(3, Math.max(0, t.greenCombo)));
     if (telemetryStrip.dataset.comboTier !== comboTier) {
       telemetryStrip.dataset.comboTier = comboTier;
       chipCombo.dataset.comboTier = comboTier;
     }
     chipSpeed.classList.toggle('coasting', t.coasting && !t.finished);
+    chipCombo.classList.toggle('combo-hot', t.greenCombo >= 2 && !t.finished);
+    chipCombo.classList.toggle('combo-surge', t.greenCombo >= 4 && !t.finished);
     barPlayer.style.width = `${t.playerProgressPct}%`;
     barAuto.style.width = `${t.autoProgressPct}%`;
     pctPlayer.textContent = `${t.playerProgressPct}%`;
@@ -194,7 +213,8 @@ window.__GREENWAVE_LAB__ = {
       id: l.id,
       title: l.title,
       difficulty: l.difficulty,
-      visibilityRadiusM: l.visibilityRadiusM
+      visibilityRadiusM: l.visibilityRadiusM,
+      destinationId: l.destinationId
     })),
   loadLevel: (id: string) => {
     const found = findLevelById(id);
@@ -204,7 +224,9 @@ window.__GREENWAVE_LAB__ = {
     updateLevelMetaUI();
     return true;
   },
+  reset: () => game.reset(),
   autoDriveOptimal: () => game.autoDriveOptimal(),
+  advanceSimulation: (seconds: number) => game.advanceSimulation(seconds),
   getSnapshot: () => game.getSnapshot(),
   getBalanceReport: () => game.getBalanceReport()
 };
