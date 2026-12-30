@@ -51,7 +51,17 @@ async function main() {
     const errors = [];
     page.on('pageerror', (err) => errors.push(`PAGEERROR: ${err.message}`));
     page.on('console', (msg) => {
-      if (msg.type() === 'error') errors.push(`CONSOLE_ERROR: ${msg.text()}`);
+      if (msg.type() === 'error') {
+        errors.push(`CONSOLE_ERROR: ${msg.text()}`);
+      }
+    });
+    page.on('requestfailed', (req) => {
+      errors.push(`REQUEST_FAILED: ${req.url()} (${req.failure()?.errorText || 'unknown'})`);
+    });
+    page.on('response', (res) => {
+      if (res.status() >= 400) {
+        errors.push(`HTTP_${res.status()}: ${res.url()}`);
+      }
     });
 
     await page.goto(BASE_URL, { waitUntil: 'networkidle' });
@@ -63,30 +73,61 @@ async function main() {
     for (const lvl of levels) {
       await page.evaluate((id) => window.__GREENWAVE_LAB__.loadLevel(id), lvl.id);
       await page.evaluate(() => window.__GREENWAVE_LAB__.autoDriveOptimal());
-      await wait(700);
+      // Capture mid-race visual screenshot and verify non-blank Canvas
+      await page.evaluate(() => window.__GREENWAVE_LAB__.advanceSimulation(6));
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${lvl.id}.png`) });
 
+      const canvasOk = await page.evaluate(() => {
+        const canvas = document.querySelector('canvas');
+        if (!canvas) return false;
+        const tmp = document.createElement('canvas');
+        tmp.width = 64;
+        tmp.height = 36;
+        const ctx = tmp.getContext('2d');
+        if (!ctx) return false;
+        ctx.drawImage(canvas, 0, 0, 64, 36);
+        const data = ctx.getImageData(0, 0, 64, 36).data;
+        let minLum = 255;
+        let maxLum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          if (lum < minLum) minLum = lum;
+          if (lum > maxLum) maxLum = lum;
+        }
+        return maxLum - minLum > 8;
+      });
+      if (!canvasOk) {
+        throw new Error(`Level ${lvl.id} rendered a blank/flat canvas`);
+      }
+
+      // Deterministically simulate full race to completion using production driving kernel
+      await page.evaluate(() => window.__GREENWAVE_LAB__.advanceSimulation(220));
       const snap = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot());
       const report = await page.evaluate(() => window.__GREENWAVE_LAB__.getBalanceReport());
+
       if (errors.length > 0) {
         throw new Error(`Browser smoke errors on ${lvl.id}:\n${errors.join('\n')}`);
       }
       if (!report.passed) {
         throw new Error(`Level ${lvl.id} failed balance gate: ${JSON.stringify(report)}`);
       }
-      if (snap.elapsedSec <= 0) {
-        throw new Error(`Level ${lvl.id} did not advance simulation clock: snap=${JSON.stringify(snap)}`);
+      if (!snap.finished || !snap.won) {
+        throw new Error(`Level ${lvl.id} optimal replay failed to win live race: snap=${JSON.stringify(snap)}`);
+      }
+      const lastNode = Array.isArray(snap.playerPath) ? snap.playerPath[snap.playerPath.length - 1] : null;
+      if (lastNode !== lvl.destinationId) {
+        throw new Error(`Level ${lvl.id} ended at ${lastNode}, expected ${lvl.destinationId}`);
       }
 
-      await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${lvl.id}.png`) });
       console.log(
-        `PASS ${lvl.id} | tOpt=${report.tOpt}s vs Auto=${report.tAuto}s (+${report.beatAutoMarginPct}%) | vs Naive=+${report.detourGainPct}% | fog=${lvl.visibilityRadiusM ?? 'FULL'}`
+        `PASS ${lvl.id} | live=${snap.elapsedSec}s vs Auto=${report.tAuto}s (won=${snap.won}, +${report.beatAutoMarginPct}%) | vs Naive=+${report.detourGainPct}% | fog=${lvl.visibilityRadiusM ?? 'FULL'}`
       );
     }
 
     if (errors.length > 0) {
       throw new Error(`Browser smoke errors:\n${errors.join('\n')}`);
     }
-    console.log('ALL GREENWAVE BROWSER SMOKE CHECKS PASSED!');
+    console.log('ALL GREENWAVE FULL-RACE BROWSER SMOKE CHECKS PASSED!');
   } finally {
     if (browser) await browser.close();
     server.kill();

@@ -61,6 +61,7 @@ export function simulatePath(
 
   return {
     nodeIds: [...nodeIds],
+    useCoast: Boolean(opts.smartCoast),
     totalTimeSec: Number(t.toFixed(2)),
     totalDistanceM: Math.round(totalDistanceM),
     redStops,
@@ -232,6 +233,7 @@ export function evaluateLevelBalance(level: LevelSpec): LevelBalanceReport {
     beatAutoMarginPct: Number(beatAutoMarginPct.toFixed(1)),
     detourGainPct: Number(detourGainPct.toFixed(1)),
     optimalPath,
+    optimalUseCoast: Boolean(optRun?.useCoast),
     naivePath,
     autoPath: autoRun?.nodeIds ?? [],
     hasDistinctOptimalDetour,

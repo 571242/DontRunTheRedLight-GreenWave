@@ -51,6 +51,7 @@ export interface LevelSpec {
 
 export interface RouteSimulationResult {
   nodeIds: string[];
+  useCoast?: boolean;
   totalTimeSec: number;
   totalDistanceM: number;
   redStops: number;
@@ -68,6 +69,7 @@ export interface LevelBalanceReport {
   beatAutoMarginPct: number;
   detourGainPct: number;
   optimalPath: string[];
+  optimalUseCoast: boolean;
   naivePath: string[];
   autoPath: string[];
   hasDistinctOptimalDetour: boolean;

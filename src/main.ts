@@ -6,9 +6,17 @@ import { CONDITION_SPECS } from './sim/physics';
 declare global {
   interface Window {
     __GREENWAVE_LAB__?: {
-      listLevels: () => Array<{ id: string; title: string; difficulty: number; visibilityRadiusM: number | null }>;
+      listLevels: () => Array<{
+        id: string;
+        title: string;
+        difficulty: number;
+        visibilityRadiusM: number | null;
+        destinationId: string;
+      }>;
       loadLevel: (id: string) => boolean;
+      reset: () => void;
       autoDriveOptimal: () => void;
+      advanceSimulation: (seconds: number) => void;
       getSnapshot: () => Record<string, unknown>;
       getBalanceReport: () => unknown;
     };
@@ -182,7 +190,8 @@ window.__GREENWAVE_LAB__ = {
       id: l.id,
       title: l.title,
       difficulty: l.difficulty,
-      visibilityRadiusM: l.visibilityRadiusM
+      visibilityRadiusM: l.visibilityRadiusM,
+      destinationId: l.destinationId
     })),
   loadLevel: (id: string) => {
     const found = findLevelById(id);
@@ -192,7 +201,9 @@ window.__GREENWAVE_LAB__ = {
     updateLevelMetaUI();
     return true;
   },
+  reset: () => game.reset(),
   autoDriveOptimal: () => game.autoDriveOptimal(),
+  advanceSimulation: (seconds: number) => game.advanceSimulation(seconds),
   getSnapshot: () => game.getSnapshot(),
   getBalanceReport: () => game.getBalanceReport()
 };

@@ -6,7 +6,8 @@ import {
   getEffectiveSpeedLimit,
   getNodeMap,
   getOutgoingEdges,
-  getSignalState
+  getSignalState,
+  stepSegmentPhysics
 } from '../sim/physics';
 import { computeAutonomousRivalRun, evaluateLevelBalance } from '../sim/solver';
 import type { LevelBalanceReport, LevelSpec, RoadEdge, RoadNode, RouteSimulationResult } from '../sim/types';
@@ -71,7 +72,9 @@ export class GreenWaveGame {
   private queuedNextNodeId: string | null = null;
   private launchDelayRemaining = 0;
   private waitingAtRed = false;
+  private segmentStoppedAtRed = false;
   private coastHeld = false;
+  private autoCoast = false;
   private finished = false;
   private won: boolean | null = null;
 
@@ -146,6 +149,9 @@ export class GreenWaveGame {
     this.queuedNextNodeId = null;
     this.launchDelayRemaining = 0;
     this.waitingAtRed = false;
+    this.segmentStoppedAtRed = false;
+    this.autoCoast = false;
+    this.autoQueue = [];
     this.finished = false;
     this.won = null;
     this.playerPath = [this.level.originId];
@@ -191,15 +197,26 @@ export class GreenWaveGame {
     return true;
   }
 
-  /** Programmatically follow a full node sequence (used by automated smoke tests or demo replay) */
+  /** Programmatically follow the solver's playable optimal route & coasting mode */
   public autoDriveOptimal(): void {
     if (this.balance.optimalPath.length < 2) return;
     this.reset();
+    this.autoCoast = this.balance.optimalUseCoast;
     this.autoQueue = this.balance.optimalPath.slice(1);
     const first = this.autoQueue.shift();
     if (first) this.chooseNextNode(first);
   }
   private autoQueue: string[] = [];
+
+  /** Deterministically advance simulation with fixed physics steps (for full-race verification) */
+  public advanceSimulation(totalSec: number, stepSec = 0.05): void {
+    const steps = Math.max(1, Math.ceil(totalSec / stepSec));
+    for (let i = 0; i < steps && !this.finished; i++) {
+      this.updatePhysics(stepSec);
+    }
+    this.render();
+    this.emitTelemetry();
+  }
 
   public getSnapshot(): Record<string, unknown> {
     return {
@@ -227,6 +244,7 @@ export class GreenWaveGame {
     this.edgeTotalM = Math.max(1, edgeLengthMeters(a, b));
     this.playerAngle = Math.atan2(b.y - a.y, b.x - a.x);
     this.waitingAtRed = false;
+    this.segmentStoppedAtRed = false;
   }
 
   private addPopup(x: number, y: number, text: string, color: string): void {
@@ -381,12 +399,8 @@ export class GreenWaveGame {
   private updatePhysics(dt: number): void {
     if (this.finished) return;
 
-    // Start clock once player picks first direction or is moving
-    if (this.targetNodeId || this.elapsedSec > 0) {
-      this.elapsedSec += dt;
-    }
-
     if (!this.targetNodeId || !this.activeEdge) {
+      if (this.elapsedSec > 0) this.elapsedSec += dt;
       this.speedMps = Math.max(0, this.speedMps - VEHICLE_PHYSICS.comfortDecelMps2 * dt);
       return;
     }
@@ -394,67 +408,48 @@ export class GreenWaveGame {
     const fromNode = this.nodeMap.get(this.currentNodeId)!;
     const toNode = this.nodeMap.get(this.targetNodeId)!;
 
-    if (this.launchDelayRemaining > 0) {
-      this.launchDelayRemaining = Math.max(0, this.launchDelayRemaining - dt);
-      this.stopPenaltySec += dt;
-      this.speedMps = 0;
-      return;
-    }
+    const segState = {
+      t: this.elapsedSec,
+      pos: this.edgeDistM,
+      speed: this.speedMps,
+      waitingAtRed: this.waitingAtRed,
+      launchDelayRemaining: this.launchDelayRemaining,
+      stopPenaltySec: this.stopPenaltySec,
+      stoppedAtRed: this.segmentStoppedAtRed
+    };
 
-    const limit = getEffectiveSpeedLimit(this.activeEdge, this.elapsedSec);
-    const rem = this.edgeTotalM - this.edgeDistM;
-    let targetSpeed = this.coastHeld ? Math.max(VEHICLE_PHYSICS.minCruiseSpeedMps, limit * 0.45) : limit;
+    const ev = stepSegmentPhysics(segState, this.activeEdge, toNode, this.edgeTotalM, dt, {
+      speedFactor: 1.0,
+      coastHeld: this.coastHeld || this.autoCoast
+    });
 
-    if (toNode.signal) {
-      const sig = getSignalState(toNode.signal, this.elapsedSec);
-      const stopDist = (this.speedMps * this.speedMps) / (2 * VEHICLE_PHYSICS.comfortDecelMps2) + 4.0;
-      if (!sig.isGreen && rem <= stopDist) {
-        targetSpeed = 0;
-      }
-    }
+    this.elapsedSec = segState.t;
+    this.edgeDistM = segState.pos;
+    this.speedMps = segState.speed;
+    this.waitingAtRed = segState.waitingAtRed;
+    this.launchDelayRemaining = segState.launchDelayRemaining;
+    this.stopPenaltySec = segState.stopPenaltySec;
+    this.segmentStoppedAtRed = segState.stoppedAtRed;
 
-    if (this.speedMps < targetSpeed) {
-      this.speedMps = Math.min(targetSpeed, this.speedMps + VEHICLE_PHYSICS.maxAccelMps2 * dt);
-    } else if (this.speedMps > targetSpeed) {
-      const decel = targetSpeed === 0 ? VEHICLE_PHYSICS.comfortDecelMps2 : VEHICLE_PHYSICS.coastDecelMps2;
-      this.speedMps = Math.max(targetSpeed, this.speedMps - decel * dt);
-    }
-
-    this.edgeDistM += this.speedMps * dt;
     const ratio = Math.min(1, this.edgeDistM / this.edgeTotalM);
     this.playerX = fromNode.x + (toNode.x - fromNode.x) * ratio;
     this.playerY = fromNode.y + (toNode.y - fromNode.y) * ratio;
 
-    // Check red light hold right at junction stop line
-    if (toNode.signal && this.edgeDistM >= this.edgeTotalM - 2.5) {
-      const sig = getSignalState(toNode.signal, this.elapsedSec);
-      if (!sig.isGreen) {
-        if (!this.waitingAtRed) {
-          this.waitingAtRed = true;
-          this.redStops++;
-          this.greenCombo = 0;
-          this.audio.playRedStop();
-          this.addPopup(toNode.x, toNode.y - 18, '红灯刹停！启动损耗', '#ff4d6d');
-        }
-        this.speedMps = 0;
-        this.edgeDistM = this.edgeTotalM - 2.5;
-        this.stopPenaltySec += dt;
-        return;
-      } else if (this.waitingAtRed) {
-        this.waitingAtRed = false;
-        this.launchDelayRemaining = VEHICLE_PHYSICS.stopLaunchDelaySec;
-        return;
-      }
+    if (ev.justStoppedAtRed) {
+      this.redStops++;
+      this.greenCombo = 0;
+      this.audio.playRedStop();
+      this.addPopup(toNode.x, toNode.y - 18, '红灯刹停！启动损耗', '#ff4d6d');
     }
 
     // Arrived at junction!
-    if (this.edgeDistM >= this.edgeTotalM) {
+    if (ev.arrived) {
       this.currentNodeId = this.targetNodeId;
       this.playerPath.push(this.currentNodeId);
       this.playerX = toNode.x;
       this.playerY = toNode.y;
 
-      if (toNode.signal && this.speedMps >= 7.0) {
+      if (ev.greenWave) {
         this.greenCombo++;
         this.totalGreenWaves++;
         this.audio.playGreenWave(this.greenCombo);
