@@ -31,10 +31,10 @@ app.innerHTML = `
         <button class="btn btn-sm" id="btn-demo" type="button">AI最优线示范</button>
         <button class="btn btn-sm" id="btn-mute" type="button">音效：开</button>
       </div>
-      <div class="telemetry-strip">
+      <div class="telemetry-strip" id="telemetry-strip" data-combo-tier="0">
         <span class="metric-chip">时间 <strong id="m-time">0.0s</strong></span>
-        <span class="metric-chip">车速 <strong id="m-speed">0 km/h</strong></span>
-        <span class="metric-chip">绿波连过 <strong id="m-combo">0</strong></span>
+        <span class="metric-chip" id="chip-speed">车速 <strong id="m-speed">0 km/h</strong></span>
+        <span class="metric-chip" id="chip-combo" data-combo-tier="0">绿波连过 <strong id="m-combo">0</strong></span>
         <span class="metric-chip warn">刹停损耗 <strong id="m-loss">0.0s</strong></span>
       </div>
     </header>
@@ -90,6 +90,9 @@ document.body.appendChild(resultDialog);
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
 const levelSelect = document.getElementById('level-select') as HTMLSelectElement;
+const telemetryStrip = document.getElementById('telemetry-strip') as HTMLElement;
+const chipSpeed = document.getElementById('chip-speed') as HTMLElement;
+const chipCombo = document.getElementById('chip-combo') as HTMLElement;
 const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
 const mCombo = document.getElementById('m-combo')!;
@@ -118,6 +121,12 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     mSpeed.textContent = `${t.speedKmh} km/h`;
     mCombo.textContent = `${t.greenCombo}`;
     mLoss.textContent = `${t.stopPenaltySec.toFixed(1)}s`;
+    const comboTier = String(Math.min(3, Math.max(0, t.greenCombo)));
+    if (telemetryStrip.dataset.comboTier !== comboTier) {
+      telemetryStrip.dataset.comboTier = comboTier;
+      chipCombo.dataset.comboTier = comboTier;
+    }
+    chipSpeed.classList.toggle('coasting', t.coasting && !t.finished);
     barPlayer.style.width = `${t.playerProgressPct}%`;
     barAuto.style.width = `${t.autoProgressPct}%`;
     pctPlayer.textContent = `${t.playerProgressPct}%`;
@@ -173,6 +182,9 @@ const btnMute = document.getElementById('btn-mute')!;
 btnMute.addEventListener('click', () => {
   const next = !game.getAudio().isMuted();
   game.getAudio().setMuted(next);
+  if (!next) {
+    game.getAudio().unlock();
+  }
   btnMute.textContent = next ? '音效：关' : '音效：开';
 });
 
