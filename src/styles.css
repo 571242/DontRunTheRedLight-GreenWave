@@ -81,6 +81,7 @@ body {
   padding: 5px 12px;
   font-size: 0.82rem;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
 .metric-chip strong {
@@ -89,6 +90,56 @@ body {
 
 .metric-chip.warn strong {
   color: var(--red);
+}
+
+.metric-chip.coasting {
+  border-color: rgba(255, 212, 59, 0.55);
+  box-shadow: 0 0 10px rgba(255, 212, 59, 0.16);
+}
+
+.metric-chip.coasting strong {
+  color: var(--amber);
+}
+
+.metric-chip.combo-hot {
+  border-color: rgba(50, 245, 154, 0.6);
+  background: rgba(14, 34, 38, 0.88);
+  box-shadow: 0 0 12px rgba(50, 245, 154, 0.22);
+}
+
+.metric-chip.combo-hot strong {
+  color: var(--green);
+}
+
+.metric-chip.combo-surge {
+  border-color: rgba(56, 232, 255, 0.85);
+  box-shadow: 0 0 16px rgba(56, 232, 255, 0.34);
+}
+
+.top-bar[data-storm='radar'] {
+  border-bottom-color: rgba(56, 232, 255, 0.32);
+}
+
+.top-bar[data-storm='heavy'] {
+  border-bottom-color: rgba(56, 232, 255, 0.48);
+  box-shadow: inset 0 -1px 0 rgba(56, 232, 255, 0.16);
+}
+
+.top-bar[data-storm='heavy'] .storm-chip {
+  border-color: rgba(56, 232, 255, 0.5);
+  background: rgba(12, 24, 42, 0.9);
+}
+
+.top-bar[data-storm='radar'] .storm-chip strong,
+.top-bar[data-storm='heavy'] .storm-chip strong {
+  color: var(--cyan);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .metric-chip,
+  .bar-fill {
+    transition: none;
+  }
 }
 
 .btn {

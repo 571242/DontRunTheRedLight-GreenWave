@@ -21,7 +21,7 @@ let activeLevel = levels[0];
 const app = document.getElementById('app')!;
 app.innerHTML = `
   <div class="app-layout">
-    <header class="top-bar">
+    <header class="top-bar" id="top-bar" data-storm="light">
       <div class="brand-group">
         <h1 class="brand-title">🚕 别闯红灯 · 绿波竞速</h1>
         <select class="level-select" id="level-select" aria-label="选择关卡">
@@ -32,9 +32,10 @@ app.innerHTML = `
         <button class="btn btn-sm" id="btn-mute" type="button">音效：开</button>
       </div>
       <div class="telemetry-strip">
+        <span class="metric-chip storm-chip" id="chip-storm">天气 <strong id="m-storm">细雨</strong></span>
         <span class="metric-chip">时间 <strong id="m-time">0.0s</strong></span>
-        <span class="metric-chip">车速 <strong id="m-speed">0 km/h</strong></span>
-        <span class="metric-chip">绿波连过 <strong id="m-combo">0</strong></span>
+        <span class="metric-chip" id="chip-speed">车速 <strong id="m-speed">0 km/h</strong></span>
+        <span class="metric-chip" id="chip-combo">绿波连过 <strong id="m-combo">0</strong></span>
         <span class="metric-chip warn">刹停损耗 <strong id="m-loss">0.0s</strong></span>
       </div>
     </header>
@@ -89,7 +90,11 @@ resultDialog.innerHTML = `
 document.body.appendChild(resultDialog);
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
+const topBar = document.getElementById('top-bar')!;
 const levelSelect = document.getElementById('level-select') as HTMLSelectElement;
+const chipSpeed = document.getElementById('chip-speed')!;
+const chipCombo = document.getElementById('chip-combo')!;
+const mStorm = document.getElementById('m-storm')!;
 const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
 const mCombo = document.getElementById('m-combo')!;
@@ -110,6 +115,12 @@ function updateLevelMetaUI(): void {
       : `视野：雷达迷雾 ${activeLevel.visibilityRadiusM}m · 临场预测 ${activeLevel.predictHorizonSec}s`;
   levelTip.textContent = activeLevel.tips;
   levelSelect.value = activeLevel.id;
+
+  const stormTier =
+    activeLevel.difficulty >= 4 ? 'heavy' : activeLevel.visibilityRadiusM !== null || activeLevel.difficulty >= 3 ? 'radar' : activeLevel.difficulty >= 2 ? 'moderate' : 'light';
+  topBar.dataset.storm = stormTier;
+  mStorm.textContent =
+    stormTier === 'heavy' ? '暴雨雷达' : stormTier === 'radar' ? '雨雾雷达' : stormTier === 'moderate' ? '夜雨' : '细雨';
 }
 
 const game = new GreenWaveGame(canvas, activeLevel, {
@@ -118,6 +129,9 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     mSpeed.textContent = `${t.speedKmh} km/h`;
     mCombo.textContent = `${t.greenCombo}`;
     mLoss.textContent = `${t.stopPenaltySec.toFixed(1)}s`;
+    chipSpeed.classList.toggle('coasting', t.coasting && !t.finished);
+    chipCombo.classList.toggle('combo-hot', t.greenCombo >= 2 && !t.finished);
+    chipCombo.classList.toggle('combo-surge', t.greenCombo >= 4 && !t.finished);
     barPlayer.style.width = `${t.playerProgressPct}%`;
     barAuto.style.width = `${t.autoProgressPct}%`;
     pctPlayer.textContent = `${t.playerProgressPct}%`;
