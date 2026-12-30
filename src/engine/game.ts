@@ -29,6 +29,7 @@ export interface LiveTelemetry {
 }
 
 export interface FinishSummary {
+  levelId: string;
   won: boolean;
   playerTimeSec: number;
   autoTimeSec: number;
@@ -38,7 +39,9 @@ export interface FinishSummary {
   greenWaves: number;
   stopPenaltySec: number;
   playerPath: string[];
+  autoPath: string[];
   optimalPath: string[];
+  isDemoRun: boolean;
 }
 
 interface FloatingPopup {
@@ -75,6 +78,7 @@ export class GreenWaveGame {
   private segmentStoppedAtRed = false;
   private coastHeld = false;
   private autoCoast = false;
+  private isAutoDriveRun = false;
   private finished = false;
   private won: boolean | null = null;
 
@@ -151,6 +155,7 @@ export class GreenWaveGame {
     this.waitingAtRed = false;
     this.segmentStoppedAtRed = false;
     this.autoCoast = false;
+    this.isAutoDriveRun = false;
     this.autoQueue = [];
     this.finished = false;
     this.won = null;
@@ -206,6 +211,7 @@ export class GreenWaveGame {
   public autoDriveOptimal(): void {
     if (this.balance.optimalPath.length < 2) return;
     this.reset();
+    this.isAutoDriveRun = true;
     this.autoCoast = this.balance.optimalUseCoast;
     this.autoQueue = this.balance.optimalPath.slice(1);
     const first = this.autoQueue.shift();
@@ -469,6 +475,7 @@ export class GreenWaveGame {
         this.won = this.elapsedSec <= this.rivalRun.totalTimeSec;
         this.audio.playFinish(this.won);
         this.onFinish({
+          levelId: this.level.id,
           won: this.won,
           playerTimeSec: Number(this.elapsedSec.toFixed(2)),
           autoTimeSec: this.rivalRun.totalTimeSec,
@@ -478,7 +485,9 @@ export class GreenWaveGame {
           greenWaves: this.totalGreenWaves,
           stopPenaltySec: Number(this.stopPenaltySec.toFixed(1)),
           playerPath: [...this.playerPath],
-          optimalPath: [...this.balance.optimalPath]
+          autoPath: [...this.rivalRun.nodeIds],
+          optimalPath: [...this.balance.optimalPath],
+          isDemoRun: this.isAutoDriveRun
         });
         return;
       }
