@@ -144,7 +144,12 @@ async function main() {
       throw new Error('Could not focus modal retry button');
     }
     await page.keyboard.press('Space');
-    await wait(50);
+    await page
+      .waitForFunction(
+        () => !document.querySelector('dialog')?.open && !window.__GREENWAVE_LAB__.getSnapshot().finished,
+        { timeout: 2000 }
+      )
+      .catch(() => {});
     const afterModalSpace = await page.evaluate(() => ({
       modalOpen: Boolean(document.querySelector('dialog')?.open),
       activeId: document.activeElement?.id ?? null,
