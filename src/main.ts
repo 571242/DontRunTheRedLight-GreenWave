@@ -48,7 +48,7 @@ app.innerHTML = `
     </header>
 
     <main class="stage-wrap">
-      <canvas id="game-canvas"></canvas>
+      <canvas id="game-canvas" tabindex="0"></canvas>
       <div class="race-bars">
         <div class="race-card">
           <div style="font-size:0.84rem;font-weight:700" id="level-headline">${activeLevel.title}</div>
@@ -77,7 +77,7 @@ app.innerHTML = `
 
     <footer class="bottom-bar">
       <span id="level-tip">${activeLevel.tips}</span>
-      <span>操作：点击高亮路口 或 WASD/方向键选路 · 按住 [Space] 轻滑控速卡绿波 · [R] 重开</span>
+      <span>操作：聚焦地图后可用 WASD/方向键/数字键 1-9 选路 · 点击高亮路口 · 按住 [Space] 轻滑控速卡绿波 · [R] 重开</span>
     </footer>
   </div>
 `;
@@ -161,8 +161,10 @@ resultDialog.addEventListener('close', () => {
     activeLevel = levels[(idx + 1) % levels.length];
     game.loadLevel(activeLevel);
     updateLevelMetaUI();
+    canvas.focus({ preventScroll: true });
   } else if (val === 'retry') {
     game.reset();
+    canvas.focus({ preventScroll: true });
   }
 });
 

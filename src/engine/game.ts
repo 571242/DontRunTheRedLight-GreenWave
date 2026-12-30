@@ -183,7 +183,17 @@ export class GreenWaveGame {
       .map((item) => ({ ...item, node: this.nodeMap.get(item.toNodeId)! }))
       .filter((x) => Boolean(x.node));
     const forwardOnly = all.filter((x) => x.toNodeId !== prevNodeId);
-    return forwardOnly.length > 0 ? forwardOnly : all;
+    const result = forwardOnly.length > 0 ? forwardOnly : all;
+    const anchor = this.nodeMap.get(fromNodeId);
+    if (!anchor) return result;
+    return [...result].sort((a, b) => {
+      const angleA =
+        (Math.atan2(a.node.y - anchor.y, a.node.x - anchor.x) + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2);
+      const angleB =
+        (Math.atan2(b.node.y - anchor.y, b.node.x - anchor.x) + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2);
+      if (angleA !== angleB) return angleA - angleB;
+      return a.toNodeId.localeCompare(b.toNodeId);
+    });
   }
 
   public chooseNextNode(nodeId: string): boolean {
@@ -230,6 +240,8 @@ export class GreenWaveGame {
       speedMps: Number(this.speedMps.toFixed(2)),
       currentNodeId: this.currentNodeId,
       targetNodeId: this.targetNodeId,
+      queuedNextNodeId: this.queuedNextNodeId,
+      coasting: this.coastHeld,
       finished: this.finished,
       won: this.won,
       redStops: this.redStops,
@@ -258,8 +270,10 @@ export class GreenWaveGame {
 
   private bindEvents(): void {
     window.addEventListener('resize', this.handleResize);
-    window.addEventListener('keydown', this.handleKeyDown);
+    this.canvas.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
+    this.canvas.addEventListener('blur', this.handleBlur);
+    window.addEventListener('blur', this.handleBlur);
     this.canvas.addEventListener('pointerdown', this.handleCanvasClick);
   }
 
@@ -303,6 +317,7 @@ export class GreenWaveGame {
   }
 
   private handleCanvasClick = (e: PointerEvent): void => {
+    this.canvas.focus({ preventScroll: true });
     if (this.finished) return;
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -325,16 +340,32 @@ export class GreenWaveGame {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || this.finished) return;
     if (e.code === 'Space') {
       e.preventDefault();
       this.coastHeld = true;
       return;
     }
     if (e.code === 'KeyR') {
+      e.preventDefault();
       this.autoQueue = [];
       this.reset();
       return;
+    }
+
+    // Deterministic numeric branch selection (Digit1-Digit9)
+    if (e.code.startsWith('Digit') && e.code.length === 6) {
+      const idx = Number(e.code[5]) - 1;
+      if (idx >= 0 && idx < 9) {
+        const anchorId = this.targetNodeId ?? this.currentNodeId;
+        const choices = this.getChoiceNodes(anchorId);
+        if (idx < choices.length) {
+          e.preventDefault();
+          this.autoQueue = [];
+          this.chooseNextNode(choices[idx].toNodeId);
+        }
+        return;
+      }
     }
 
     // Directional branch selection (WASD / Arrows)
@@ -373,6 +404,10 @@ export class GreenWaveGame {
     if (e.code === 'Space') {
       this.coastHeld = false;
     }
+  };
+
+  private handleBlur = (): void => {
+    this.coastHeld = false;
   };
 
   private getRivalPositionAt(t: number): { x: number; y: number; progress: number } {
@@ -466,6 +501,7 @@ export class GreenWaveGame {
 
       if (this.currentNodeId === this.level.destinationId) {
         this.finished = true;
+        this.coastHeld = false;
         this.won = this.elapsedSec <= this.rivalRun.totalTimeSec;
         this.audio.playFinish(this.won);
         this.onFinish({
@@ -607,7 +643,8 @@ export class GreenWaveGame {
     // Highlight next clickable branch choices
     const anchor = this.targetNodeId ?? this.currentNodeId;
     const choices = this.finished ? [] : this.getChoiceNodes(anchor);
-    const choiceIds = new Set(choices.map((c) => c.toNodeId));
+    const choiceIndexMap = new Map<string, number>();
+    choices.forEach((c, idx) => choiceIndexMap.set(c.toNodeId, idx + 1));
 
     // Draw nodes & live signal phase countdown rings
     for (const node of this.level.nodes) {
@@ -615,7 +652,8 @@ export class GreenWaveGame {
       const vis = this.isVisible(node.x, node.y);
       const isOrigin = node.id === this.level.originId;
       const isDest = node.id === this.level.destinationId;
-      const isChoice = choiceIds.has(node.id);
+      const choiceNum = choiceIndexMap.get(node.id);
+      const isChoice = choiceNum !== undefined;
       const isQueued = this.queuedNextNodeId === node.id;
 
       // Pulsing target ring for selectable next intersections
@@ -626,6 +664,24 @@ export class GreenWaveGame {
         ctx.beginPath();
         ctx.arc(nx, ny, pulse, 0, Math.PI * 2);
         ctx.stroke();
+
+        // Numeric shortcut badge (1-9)
+        if (choiceNum <= 9) {
+          const bx = nx + 18;
+          const by = ny - 12;
+          ctx.fillStyle = isQueued ? '#ffe066' : '#0c101c';
+          ctx.strokeStyle = isQueued ? '#0c101c' : '#38e8ff';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(bx, by, 8.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isQueued ? '#0c101c' : '#eef4ff';
+          ctx.font = '700 10px ui-monospace, Consolas, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`${choiceNum}`, bx, by + 0.5);
+        }
       }
 
       // Signal countdown arc
@@ -760,8 +816,10 @@ export class GreenWaveGame {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
-    window.removeEventListener('keydown', this.handleKeyDown);
+    this.canvas.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    this.canvas.removeEventListener('blur', this.handleBlur);
+    window.removeEventListener('blur', this.handleBlur);
     this.canvas.removeEventListener('pointerdown', this.handleCanvasClick);
   }
 }
