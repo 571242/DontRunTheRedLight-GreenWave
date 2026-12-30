@@ -91,6 +91,26 @@ body {
   color: var(--red);
 }
 
+.metric-chip.coast-chip {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.96);
+  transition: opacity 0.12s ease, transform 0.12s ease, box-shadow 0.12s ease;
+  border-color: rgba(56, 232, 255, 0.75);
+  background: rgba(14, 52, 68, 0.88);
+  color: #d8fbff;
+}
+
+.metric-chip.coast-chip strong {
+  color: var(--cyan);
+}
+
+.metric-chip.coast-chip.active {
+  opacity: 1;
+  transform: scale(1);
+  box-shadow: 0 0 12px rgba(56, 232, 255, 0.48), inset 0 0 6px rgba(56, 232, 255, 0.25);
+}
+
 .btn {
   appearance: none;
   border: 1px solid var(--border);

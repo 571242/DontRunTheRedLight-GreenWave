@@ -44,6 +44,7 @@ app.innerHTML = `
         <span class="metric-chip">车速 <strong id="m-speed">0 km/h</strong></span>
         <span class="metric-chip">绿波连过 <strong id="m-combo">0</strong></span>
         <span class="metric-chip warn">刹停损耗 <strong id="m-loss">0.0s</strong></span>
+        <span class="metric-chip coast-chip" id="m-coast-chip" aria-hidden="true">滑行控速 <strong>ON</strong></span>
       </div>
     </header>
 
@@ -102,6 +103,7 @@ const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
 const mCombo = document.getElementById('m-combo')!;
 const mLoss = document.getElementById('m-loss')!;
+const mCoastChip = document.getElementById('m-coast-chip')!;
 const barPlayer = document.getElementById('bar-player') as HTMLElement;
 const barAuto = document.getElementById('bar-auto') as HTMLElement;
 const pctPlayer = document.getElementById('pct-player')!;
@@ -126,6 +128,8 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     mSpeed.textContent = `${t.speedKmh} km/h`;
     mCombo.textContent = `${t.greenCombo}`;
     mLoss.textContent = `${t.stopPenaltySec.toFixed(1)}s`;
+    mCoastChip.classList.toggle('active', t.coasting);
+    mCoastChip.setAttribute('aria-hidden', String(!t.coasting));
     barPlayer.style.width = `${t.playerProgressPct}%`;
     barAuto.style.width = `${t.autoProgressPct}%`;
     pctPlayer.textContent = `${t.playerProgressPct}%`;
