@@ -1,5 +1,5 @@
 import './styles.css';
-import { GreenWaveGame, type FinishSummary, type LiveTelemetry } from './engine/game';
+import { GreenWaveGame, type FinishSummary, type GameStatusEvent, type LiveTelemetry } from './engine/game';
 import { findLevelById, getAllLevels } from './levels/registry';
 import { CONDITION_SPECS } from './sim/physics';
 
@@ -31,13 +31,13 @@ app.innerHTML = `
   <div class="app-layout">
     <header class="top-bar" id="top-bar" data-storm="light">
       <div class="brand-group">
-        <h1 class="brand-title">🚕 别闯红灯 · 绿波竞速</h1>
+        <h1 class="brand-title"><span aria-hidden="true">🚕</span> 别闯红灯 · 绿波竞速</h1>
         <select class="level-select" id="level-select" aria-label="选择关卡">
           ${levels.map((l) => `<option value="${l.id}">${l.title}</option>`).join('')}
         </select>
         <button class="btn btn-sm" id="btn-restart" type="button">重开 (R)</button>
         <button class="btn btn-sm" id="btn-demo" type="button">AI最优线示范</button>
-        <button class="btn btn-sm" id="btn-mute" type="button">音效：开</button>
+        <button class="btn btn-sm" id="btn-mute" type="button" aria-pressed="false">音效：开</button>
       </div>
       <div class="telemetry-strip">
         <span class="metric-chip storm-chip" id="chip-storm">天气 <strong id="m-storm">细雨</strong></span>
@@ -49,30 +49,32 @@ app.innerHTML = `
     </header>
 
     <main class="stage-wrap">
-      <canvas id="game-canvas"></canvas>
+      <canvas id="game-canvas" role="img" aria-label="绿波竞速实时路网地图" aria-describedby="canvas-summary">当前浏览器不支持 Canvas，无法显示绿波竞速实时路网地图。</canvas>
+      <div id="canvas-summary" class="sr-only"></div>
+      <div id="game-status-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="race-bars">
         <div class="race-card">
-          <div style="font-size:0.84rem;font-weight:700" id="level-headline">${activeLevel.title}</div>
+          <h2 style="margin:0;font-size:0.84rem;font-weight:700" id="level-headline">${activeLevel.title}</h2>
           <div style="font-size:0.75rem;color:var(--muted);margin-top:2px" id="level-vis-tag"></div>
           <div class="bar-row">
-            <span style="color:var(--amber)">你的出租车</span>
-            <div class="bar-track"><div class="bar-fill player" id="bar-player" style="width:0%"></div></div>
+            <span id="label-player" style="color:var(--amber)">你的出租车</span>
+            <div class="bar-track" id="track-player" role="progressbar" aria-labelledby="label-player" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0%"><div class="bar-fill player" id="bar-player" style="width:0%"></div></div>
             <span id="pct-player">0%</span>
           </div>
           <div class="bar-row">
-            <span style="color:var(--purple)">无人驾驶车</span>
-            <div class="bar-track"><div class="bar-fill auto" id="bar-auto" style="width:0%"></div></div>
+            <span id="label-auto" style="color:var(--purple)">无人驾驶车</span>
+            <div class="bar-track" id="track-auto" role="progressbar" aria-labelledby="label-auto" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0%"><div class="bar-fill auto" id="bar-auto" style="width:0%"></div></div>
             <span id="pct-auto">0%</span>
           </div>
         </div>
-        <div class="legend-card">
+        <ul class="legend-card" aria-label="路况图例">
           ${Object.values(CONDITION_SPECS)
             .map(
               (s) =>
-                `<span><i class="legend-dot" style="background:${s.color}"></i>${s.label} ${Math.round(s.defaultSpeedMps * 3.6)}km/h</span>`
+                `<li><i class="legend-dot" aria-hidden="true" style="background:${s.color}"></i>${s.label} ${Math.round(s.defaultSpeedMps * 3.6)}km/h</li>`
             )
             .join('')}
-        </div>
+        </ul>
       </div>
     </main>
 
@@ -87,7 +89,7 @@ const resultDialog = document.createElement('dialog');
 resultDialog.setAttribute('closedby', 'any');
 resultDialog.setAttribute('aria-labelledby', 'res-title');
 resultDialog.innerHTML = `
-  <h1 id="res-title" style="margin:0 0 6px;font-size:1.3rem">抵达终点</h1>
+  <h2 id="res-title" style="margin:0 0 6px;font-size:1.3rem">抵达终点</h2>
   <p id="res-subtitle" style="margin:0;color:var(--muted);font-size:0.9rem"></p>
   <div class="result-grid" id="res-grid"></div>
   <form method="dialog" style="display:flex;gap:10px;justify-content:flex-end;margin-top:14px">
@@ -98,6 +100,8 @@ resultDialog.innerHTML = `
 document.body.appendChild(resultDialog);
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
+const canvasSummary = document.getElementById('canvas-summary')!;
+const gameStatusLive = document.getElementById('game-status-live')!;
 const topBar = document.getElementById('top-bar')!;
 const levelSelect = document.getElementById('level-select') as HTMLSelectElement;
 const chipSpeed = document.getElementById('chip-speed')!;
@@ -107,6 +111,8 @@ const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
 const mCombo = document.getElementById('m-combo')!;
 const mLoss = document.getElementById('m-loss')!;
+const trackPlayer = document.getElementById('track-player')!;
+const trackAuto = document.getElementById('track-auto')!;
 const barPlayer = document.getElementById('bar-player') as HTMLElement;
 const barAuto = document.getElementById('bar-auto') as HTMLElement;
 const pctPlayer = document.getElementById('pct-player')!;
@@ -115,7 +121,79 @@ const levelHeadline = document.getElementById('level-headline')!;
 const levelVisTag = document.getElementById('level-vis-tag')!;
 const levelTip = document.getElementById('level-tip')!;
 
-function updateLevelMetaUI(): void {
+const SUMMARY_THROTTLE_MS = 2000;
+const COAST_COOLDOWN_MS = 800;
+
+let game: GreenWaveGame | null = null;
+let lastPlayerPct = 0;
+let lastAutoPct = 0;
+let lastSummaryWallMs = 0;
+let lastSummarySimSec = -Infinity;
+let lastSummaryText = '';
+let lastCoastAnnounceMs = -Infinity;
+let lastAnnouncedMessage = '';
+let pendingAnnounceTimer: number | null = null;
+
+function clearPendingAnnouncement(): void {
+  if (pendingAnnounceTimer !== null) {
+    window.clearTimeout(pendingAnnounceTimer);
+    pendingAnnounceTimer = null;
+  }
+}
+
+function resetAccessibilityProgress(): void {
+  clearPendingAnnouncement();
+  lastPlayerPct = 0;
+  lastAutoPct = 0;
+  trackPlayer.setAttribute('aria-valuenow', '0');
+  trackPlayer.setAttribute('aria-valuetext', '0%');
+  trackAuto.setAttribute('aria-valuenow', '0');
+  trackAuto.setAttribute('aria-valuetext', '0%');
+}
+
+function announceStatus(message: string, options?: { throttleKey?: 'coast'; cooldownMs?: number }): void {
+  const now = performance.now();
+  if (options?.throttleKey === 'coast') {
+    const cooldown = options.cooldownMs ?? COAST_COOLDOWN_MS;
+    if (now - lastCoastAnnounceMs < cooldown) {
+      return;
+    }
+    lastCoastAnnounceMs = now;
+  }
+
+  clearPendingAnnouncement();
+  if (message === lastAnnouncedMessage && gameStatusLive.textContent === message) {
+    gameStatusLive.textContent = '';
+    pendingAnnounceTimer = window.setTimeout(() => {
+      gameStatusLive.textContent = message;
+      pendingAnnounceTimer = null;
+    }, 0);
+  } else {
+    gameStatusLive.textContent = message;
+  }
+  lastAnnouncedMessage = message;
+}
+
+function syncCanvasSummary(force = false, elapsedSec?: number): void {
+  if (!game) return;
+  const now = performance.now();
+  const wallDue = now - lastSummaryWallMs >= SUMMARY_THROTTLE_MS;
+  const simDue = elapsedSec !== undefined && Math.abs(elapsedSec - lastSummarySimSec) >= 2;
+  if (!force && !wallDue && !simDue) {
+    return;
+  }
+  const next = game.getAccessibleSummary();
+  lastSummaryWallMs = now;
+  if (elapsedSec !== undefined) {
+    lastSummarySimSec = elapsedSec;
+  }
+  if (next !== lastSummaryText) {
+    canvasSummary.textContent = next;
+    lastSummaryText = next;
+  }
+}
+
+function updateLevelMetaUI(announce = false): void {
   levelHeadline.textContent = activeLevel.title;
   levelVisTag.textContent =
     activeLevel.visibilityRadiusM === null
@@ -129,9 +207,14 @@ function updateLevelMetaUI(): void {
   topBar.dataset.storm = stormTier;
   mStorm.textContent =
     stormTier === 'heavy' ? '暴雨雷达' : stormTier === 'radar' ? '雨雾雷达' : stormTier === 'moderate' ? '夜雨' : '细雨';
+
+  syncCanvasSummary(true, 0);
+  if (announce) {
+    announceStatus(`已切换关卡：${activeLevel.title}`);
+  }
 }
 
-const game = new GreenWaveGame(canvas, activeLevel, {
+game = new GreenWaveGame(canvas, activeLevel, {
   onTelemetry(t: LiveTelemetry) {
     mTime.textContent = `${t.elapsedSec.toFixed(1)}s`;
     mSpeed.textContent = `${t.speedKmh} km/h`;
@@ -144,12 +227,56 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     barAuto.style.width = `${t.autoProgressPct}%`;
     pctPlayer.textContent = `${t.playerProgressPct}%`;
     pctAuto.textContent = `${t.autoProgressPct}%`;
+
+    const playerPct = Math.round(t.playerProgressPct);
+    if (playerPct !== lastPlayerPct) {
+      lastPlayerPct = playerPct;
+      trackPlayer.setAttribute('aria-valuenow', String(playerPct));
+      trackPlayer.setAttribute('aria-valuetext', `${playerPct}%`);
+    }
+    const autoPct = Math.round(t.autoProgressPct);
+    if (autoPct !== lastAutoPct) {
+      lastAutoPct = autoPct;
+      trackAuto.setAttribute('aria-valuenow', String(autoPct));
+      trackAuto.setAttribute('aria-valuetext', `${autoPct}%`);
+    }
+
+    syncCanvasSummary(false, t.elapsedSec);
+  },
+  onStatusEvent(event: GameStatusEvent) {
+    if (event.type === 'reset') {
+      resetAccessibilityProgress();
+      lastSummarySimSec = 0;
+      syncCanvasSummary(true, 0);
+      return;
+    }
+    if (event.type === 'junction') {
+      syncCanvasSummary(true);
+      return;
+    }
+    if (event.type === 'red_stop') {
+      announceStatus(`在${event.nodeLabel}遇到红灯刹停，累计刹停 ${event.redStops} 次`);
+      return;
+    }
+    if (event.type === 'green_wave') {
+      announceStatus(`绿波连过 ${event.greenCombo} 次，顺利通过${event.nodeLabel}`);
+      return;
+    }
+    if (event.type === 'coast_start') {
+      announceStatus('开启轻滑控速模式', { throttleKey: 'coast', cooldownMs: COAST_COOLDOWN_MS });
+      return;
+    }
+    if (event.type === 'coast_end') {
+      announceStatus('恢复正常巡航', { throttleKey: 'coast', cooldownMs: COAST_COOLDOWN_MS });
+    }
   },
   onFinish(summary: FinishSummary) {
     const titleEl = resultDialog.querySelector('#res-title')!;
     const subEl = resultDialog.querySelector('#res-subtitle')!;
     const gridEl = resultDialog.querySelector('#res-grid')!;
-    titleEl.textContent = summary.won ? '🏆 跑赢无人驾驶车！' : '⏱️ 差一点，无人车先一步抵达';
+    titleEl.innerHTML = summary.won
+      ? '<span aria-hidden="true">🏆</span> 跑赢无人驾驶车！'
+      : '<span aria-hidden="true">⏱️</span> 差一点，无人车先一步抵达';
     subEl.textContent = summary.won
       ? `你比无人驾驶快了 ${(summary.autoTimeSec - summary.playerTimeSec).toFixed(2)} 秒，完美诠释老司机绿波直觉！`
       : `无人车耗时 ${summary.autoTimeSec.toFixed(1)}s；尽量避开红灯刹停和拥堵段再试一次！`;
@@ -159,13 +286,14 @@ const game = new GreenWaveGame(canvas, activeLevel, {
       <div class="result-stat"><small>理论最优参考</small><strong style="color:var(--green)">${summary.optimalTimeSec.toFixed(2)}s</strong></div>
       <div class="result-stat"><small>红灯刹停 / 损耗</small><strong style="color:var(--red)">${summary.redStops} 次 / ${summary.stopPenaltySec}s</strong></div>
     `;
+    syncCanvasSummary(true, summary.playerTimeSec);
     if (!resultDialog.open) {
       resultDialog.showModal();
     }
   }
 });
 
-updateLevelMetaUI();
+updateLevelMetaUI(false);
 
 resultDialog.addEventListener('close', () => {
   const val = resultDialog.returnValue;
@@ -173,10 +301,10 @@ resultDialog.addEventListener('close', () => {
   if (val === 'next') {
     const idx = levels.findIndex((l) => l.id === activeLevel.id);
     activeLevel = levels[(idx + 1) % levels.length];
-    game.loadLevel(activeLevel);
-    updateLevelMetaUI();
+    game!.loadLevel(activeLevel);
+    updateLevelMetaUI(true);
   } else if (val === 'retry') {
-    game.reset();
+    game!.reset();
   }
 });
 
@@ -184,18 +312,19 @@ levelSelect.addEventListener('change', () => {
   const found = findLevelById(levelSelect.value);
   if (found) {
     activeLevel = found;
-    game.loadLevel(activeLevel);
-    updateLevelMetaUI();
+    game!.loadLevel(activeLevel);
+    updateLevelMetaUI(true);
   }
 });
 
-document.getElementById('btn-restart')!.addEventListener('click', () => game.reset());
-document.getElementById('btn-demo')!.addEventListener('click', () => game.autoDriveOptimal());
+document.getElementById('btn-restart')!.addEventListener('click', () => game!.reset());
+document.getElementById('btn-demo')!.addEventListener('click', () => game!.autoDriveOptimal());
 const btnMute = document.getElementById('btn-mute')!;
 btnMute.addEventListener('click', () => {
-  const next = !game.getAudio().isMuted();
-  game.getAudio().setMuted(next);
+  const next = !game!.getAudio().isMuted();
+  game!.getAudio().setMuted(next);
   btnMute.textContent = next ? '音效：关' : '音效：开';
+  btnMute.setAttribute('aria-pressed', String(next));
 });
 
 window.__GREENWAVE_LAB__ = {
@@ -211,13 +340,13 @@ window.__GREENWAVE_LAB__ = {
     const found = findLevelById(id);
     if (!found) return false;
     activeLevel = found;
-    game.loadLevel(activeLevel);
-    updateLevelMetaUI();
+    game!.loadLevel(activeLevel);
+    updateLevelMetaUI(true);
     return true;
   },
-  reset: () => game.reset(),
-  autoDriveOptimal: () => game.autoDriveOptimal(),
-  advanceSimulation: (seconds: number) => game.advanceSimulation(seconds),
-  getSnapshot: () => game.getSnapshot(),
-  getBalanceReport: () => game.getBalanceReport()
+  reset: () => game!.reset(),
+  autoDriveOptimal: () => game!.autoDriveOptimal(),
+  advanceSimulation: (seconds: number) => game!.advanceSimulation(seconds),
+  getSnapshot: () => game!.getSnapshot(),
+  getBalanceReport: () => game!.getBalanceReport()
 };

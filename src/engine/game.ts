@@ -42,6 +42,14 @@ export interface FinishSummary {
   optimalPath: string[];
 }
 
+export type GameStatusEvent =
+  | { type: 'red_stop'; nodeId: string; nodeLabel: string; redStops: number }
+  | { type: 'green_wave'; nodeId: string; nodeLabel: string; greenCombo: number }
+  | { type: 'coast_start' }
+  | { type: 'coast_end' }
+  | { type: 'junction'; nodeId: string; nodeLabel: string }
+  | { type: 'reset' };
+
 interface FloatingPopup {
   x: number;
   y: number;
@@ -62,6 +70,7 @@ export class GreenWaveGame {
 
   private onTelemetry: (t: LiveTelemetry) => void;
   private onFinish: (summary: FinishSummary) => void;
+  private onStatusEvent?: (event: GameStatusEvent) => void;
 
   // Player live state
   private elapsedSec = 0;
@@ -107,12 +116,14 @@ export class GreenWaveGame {
     callbacks: {
       onTelemetry: (t: LiveTelemetry) => void;
       onFinish: (summary: FinishSummary) => void;
+      onStatusEvent?: (event: GameStatusEvent) => void;
     }
   ) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d')!;
     this.onTelemetry = callbacks.onTelemetry;
     this.onFinish = callbacks.onFinish;
+    this.onStatusEvent = callbacks.onStatusEvent;
     this.level = level;
     this.nodeMap = getNodeMap(level);
     this.rivalRun = computeAutonomousRivalRun(level);
@@ -180,6 +191,7 @@ export class GreenWaveGame {
     if (outs.length === 1) {
       this.chooseNextNode(outs[0].toNodeId);
     }
+    this.onStatusEvent?.({ type: 'reset' });
     this.emitTelemetry();
   }
 
@@ -248,6 +260,47 @@ export class GreenWaveGame {
       playerPath: [...this.playerPath],
       balancePassed: this.balance.passed
     };
+  }
+
+  public getAccessibleSummary(): string {
+    const curNode = this.nodeMap.get(this.currentNodeId);
+    const curLabel = curNode?.label ?? this.currentNodeId;
+    const targetNode = this.targetNodeId ? this.nodeMap.get(this.targetNodeId) : null;
+    const locationText = targetNode
+      ? `从${curLabel}驶向${targetNode.label ?? targetNode.id}`
+      : `当前路口${curLabel}`;
+    const speedKmh = Math.round(this.speedMps * 3.6);
+    const progressPct = this.getPlayerProgressPct();
+
+    let nextPart: string;
+    if (this.finished) {
+      nextPart = this.won ? '已抵达终点，跑赢无人驾驶车' : '已抵达终点，无人驾驶车率先到达';
+    } else {
+      const anchor = this.targetNodeId ?? this.currentNodeId;
+      const choices = this.getChoiceNodes(anchor);
+      if (choices.length === 0) {
+        nextPart = '无可选后续路口';
+      } else {
+        const items = choices.map((c) => {
+          const name = c.node.label ?? c.toNodeId;
+          const vis = this.isVisible(c.node.x, c.node.y);
+          if (!vis) {
+            return `${name}（迷雾未探测）`;
+          }
+          if (c.node.signal) {
+            const sig = getSignalState(c.node.signal, this.elapsedSec);
+            return `${name}（${sig.isGreen ? '绿灯' : '红灯'}剩余${Math.ceil(sig.phaseRemainingSec)}秒）`;
+          }
+          if (c.toNodeId === this.level.destinationId) {
+            return `${name}（终点）`;
+          }
+          return `${name}（无信号灯）`;
+        });
+        nextPart = `前方可选路口：${items.join('、')}`;
+      }
+    }
+
+    return `关卡：${this.level.title}；${locationText}；车速：${speedKmh} km/h；进度：${progressPct}%；${nextPart}。`;
   }
 
   private startSegment(fromId: string, toId: string, edge: RoadEdge): void {
@@ -362,7 +415,10 @@ export class GreenWaveGame {
     this.audio.unlock();
     if (e.code === 'Space') {
       e.preventDefault();
-      this.coastHeld = true;
+      if (!this.coastHeld) {
+        this.coastHeld = true;
+        this.onStatusEvent?.({ type: 'coast_start' });
+      }
       return;
     }
     if (e.code === 'KeyR') {
@@ -405,7 +461,10 @@ export class GreenWaveGame {
 
   private handleKeyUp = (e: KeyboardEvent): void => {
     if (e.code === 'Space') {
-      this.coastHeld = false;
+      if (this.coastHeld) {
+        this.coastHeld = false;
+        this.onStatusEvent?.({ type: 'coast_end' });
+      }
     }
   };
 
@@ -479,6 +538,12 @@ export class GreenWaveGame {
       this.greenCombo = 0;
       this.audio.playRedStop();
       this.addPopup(toNode.x, toNode.y - 18, '红灯刹停！启动损耗', '#ff4d6d');
+      this.onStatusEvent?.({
+        type: 'red_stop',
+        nodeId: toNode.id,
+        nodeLabel: toNode.label ?? toNode.id,
+        redStops: this.redStops
+      });
     }
 
     // Arrived at junction!
@@ -493,10 +558,21 @@ export class GreenWaveGame {
         this.totalGreenWaves++;
         this.audio.playGreenWave(this.greenCombo);
         this.addPopup(toNode.x, toNode.y - 18, `绿波连过 ×${this.greenCombo}`, '#38e8ff');
+        this.onStatusEvent?.({
+          type: 'green_wave',
+          nodeId: toNode.id,
+          nodeLabel: toNode.label ?? toNode.id,
+          greenCombo: this.greenCombo
+        });
       }
 
       this.targetNodeId = null;
       this.activeEdge = null;
+      this.onStatusEvent?.({
+        type: 'junction',
+        nodeId: toNode.id,
+        nodeLabel: toNode.label ?? toNode.id
+      });
 
       if (this.currentNodeId === this.level.destinationId) {
         this.finished = true;
@@ -534,12 +610,17 @@ export class GreenWaveGame {
     }
   }
 
-  private emitTelemetry(): void {
+  private getPlayerProgressPct(): number {
+    if (this.finished) return 100;
     const dest = this.nodeMap.get(this.level.destinationId)!;
     const origin = this.nodeMap.get(this.level.originId)!;
     const fullDist = Math.max(1, edgeLengthMeters(origin, dest));
     const remDist = edgeLengthMeters({ id: 'p', x: this.playerX, y: this.playerY }, dest);
-    const playerProgressPct = this.finished ? 100 : Math.max(0, Math.min(99, Math.round((1 - remDist / fullDist) * 100)));
+    return Math.max(0, Math.min(99, Math.round((1 - remDist / fullDist) * 100)));
+  }
+
+  private emitTelemetry(): void {
+    const playerProgressPct = this.getPlayerProgressPct();
     const rival = this.getRivalPositionAt(this.elapsedSec);
 
     this.onTelemetry({
