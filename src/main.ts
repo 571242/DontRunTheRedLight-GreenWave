@@ -66,6 +66,7 @@ app.innerHTML = `
         <span class="metric-chip" id="chip-speed">车速 <strong id="m-speed">0 km/h</strong></span>
         <span class="metric-chip" id="chip-combo" data-combo-tier="0">绿波连过 <strong id="m-combo">0</strong></span>
         <span class="metric-chip warn">刹停损耗 <strong id="m-loss">0.0s</strong></span>
+        <span class="metric-chip coast-chip" id="m-coast-chip" aria-hidden="true">滑行控速 <strong>ON</strong></span>
       </div>
     </header>
 
@@ -142,6 +143,7 @@ const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
 const mCombo = document.getElementById('m-combo')!;
 const mLoss = document.getElementById('m-loss')!;
+const mCoastChip = document.getElementById('m-coast-chip')!;
 const barPlayer = document.getElementById('bar-player') as HTMLElement;
 const barAuto = document.getElementById('bar-auto') as HTMLElement;
 const pctPlayer = document.getElementById('pct-player')!;
@@ -194,12 +196,15 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     mSpeed.textContent = `${t.speedKmh} km/h`;
     mCombo.textContent = `${t.greenCombo}`;
     mLoss.textContent = `${t.stopPenaltySec.toFixed(1)}s`;
+    const isCoasting = t.coasting && !t.finished;
+    mCoastChip.classList.toggle('active', isCoasting);
+    mCoastChip.setAttribute('aria-hidden', String(!isCoasting));
     const comboTier = t.finished ? '0' : String(Math.min(3, Math.max(0, t.greenCombo)));
     if (telemetryStrip.dataset.comboTier !== comboTier) {
       telemetryStrip.dataset.comboTier = comboTier;
       chipCombo.dataset.comboTier = comboTier;
     }
-    chipSpeed.classList.toggle('coasting', t.coasting && !t.finished);
+    chipSpeed.classList.toggle('coasting', isCoasting);
     chipCombo.classList.toggle('combo-hot', t.greenCombo >= 2 && !t.finished);
     chipCombo.classList.toggle('combo-surge', t.greenCombo >= 4 && !t.finished);
     barPlayer.style.width = `${t.playerProgressPct}%`;
