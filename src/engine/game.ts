@@ -173,7 +173,12 @@ export class GreenWaveGame {
   }
 
   public getChoiceNodes(fromNodeId: string): Array<{ edge: RoadEdge; toNodeId: string; node: RoadNode }> {
-    const prevNodeId = this.playerPath.length >= 2 ? this.playerPath[this.playerPath.length - 2] : null;
+    const prevNodeId =
+      this.targetNodeId && fromNodeId === this.targetNodeId
+        ? this.currentNodeId
+        : this.playerPath.length >= 2
+          ? this.playerPath[this.playerPath.length - 2]
+          : null;
     const all = getOutgoingEdges(this.level, fromNodeId)
       .map((item) => ({ ...item, node: this.nodeMap.get(item.toNodeId)! }))
       .filter((x) => Boolean(x.node));
