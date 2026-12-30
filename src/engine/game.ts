@@ -12,6 +12,7 @@ import {
 import { computeAutonomousRivalRun, evaluateLevelBalance } from '../sim/solver';
 import type { LevelBalanceReport, LevelSpec, RoadEdge, RoadNode, RouteSimulationResult } from '../sim/types';
 import { GameAudio } from './audio';
+import { AtmosphereFx } from './fx';
 
 export interface LiveTelemetry {
   elapsedSec: number;
@@ -53,6 +54,7 @@ export class GreenWaveGame {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private audio = new GameAudio();
+  private fx = new AtmosphereFx();
   private level: LevelSpec;
   private nodeMap: Map<string, RoadNode>;
   private rivalRun: RouteSimulationResult;
@@ -91,6 +93,9 @@ export class GreenWaveGame {
   private scale = 1;
   private offsetX = 0;
   private offsetY = 0;
+  private effScale = 1;
+  private effOffsetX = 0;
+  private effOffsetY = 0;
   private popups: FloatingPopup[] = [];
   private rafId = 0;
   private lastTs = 0;
@@ -112,6 +117,8 @@ export class GreenWaveGame {
     this.nodeMap = getNodeMap(level);
     this.rivalRun = computeAutonomousRivalRun(level);
     this.balance = evaluateLevelBalance(level);
+    this.fx.configureLevel(level);
+    this.audio.configureLevel(level.difficulty, level.visibilityRadiusM !== null);
 
     this.reset();
     this.bindEvents();
@@ -133,6 +140,8 @@ export class GreenWaveGame {
     this.nodeMap = getNodeMap(level);
     this.rivalRun = computeAutonomousRivalRun(level);
     this.balance = evaluateLevelBalance(level);
+    this.fx.configureLevel(level);
+    this.audio.configureLevel(level.difficulty, level.visibilityRadiusM !== null);
     this.reset();
     this.computeTransform();
   }
@@ -163,6 +172,8 @@ export class GreenWaveGame {
     this.playerY = origin.y;
     this.playerAngle = 0;
     this.popups = [];
+    this.fx.reset();
+    this.audio.reset();
 
     // Auto-select first branch toward destination if there is only one outgoing edge
     const outs = this.getChoiceNodes(this.currentNodeId);
@@ -296,26 +307,48 @@ export class GreenWaveGame {
     this.scale = Math.min((w - padX * 2) / spanX, (h - padY * 2) / spanY);
     this.offsetX = (w - spanX * this.scale) * 0.5 - minX * this.scale;
     this.offsetY = (h - spanY * this.scale) * 0.5 - minY * this.scale;
+    this.syncEffectiveTransform();
   }
 
-  private toScreen(wx: number, wy: number): [number, number] {
-    return [wx * this.scale + this.offsetX, wy * this.scale + this.offsetY];
+  private syncEffectiveTransform(): void {
+    const zoom = this.fx.getCameraZoom();
+    if (zoom === 1) {
+      this.effScale = this.scale;
+      this.effOffsetX = this.offsetX;
+      this.effOffsetY = this.offsetY;
+      return;
+    }
+    const cx = (this.canvas.clientWidth || 960) * 0.5;
+    const cy = (this.canvas.clientHeight || 540) * 0.5;
+    this.effScale = this.scale * zoom;
+    this.effOffsetX = cx + (this.offsetX - cx) * zoom;
+    this.effOffsetY = cy + (this.offsetY - cy) * zoom;
+  }
+
+  private toScreen = (wx: number, wy: number): [number, number] => {
+    return [wx * this.effScale + this.effOffsetX, wy * this.effScale + this.effOffsetY];
+  };
+
+  private screenToWorld(sx: number, sy: number): [number, number] {
+    return [(sx - this.effOffsetX) / this.effScale, (sy - this.effOffsetY) / this.effScale];
   }
 
   private handleCanvasClick = (e: PointerEvent): void => {
+    this.audio.unlock();
     if (this.finished) return;
     const rect = this.canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    const [wx, wy] = this.screenToWorld(sx, sy);
+    const maxWorldHitDist = 46 / Math.max(this.effScale, 0.001);
 
     const anchor = this.targetNodeId ?? this.currentNodeId;
     const choices = this.getChoiceNodes(anchor);
     let best: { toNodeId: string; dist: number } | null = null;
     for (const c of choices) {
-      const [nx, ny] = this.toScreen(c.node.x, c.node.y);
-      const d = Math.hypot(sx - nx, sy - ny);
-      if (d < 46 && (!best || d < best.dist)) {
-        best = { toNodeId: c.toNodeId, dist: d };
+      const dWorld = Math.hypot(wx - c.node.x, wy - c.node.y);
+      if (dWorld < maxWorldHitDist && (!best || dWorld < best.dist)) {
+        best = { toNodeId: c.toNodeId, dist: dWorld };
       }
     }
     if (best) {
@@ -326,6 +359,7 @@ export class GreenWaveGame {
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+    this.audio.unlock();
     if (e.code === 'Space') {
       e.preventDefault();
       this.coastHeld = true;
@@ -533,29 +567,23 @@ export class GreenWaveGame {
     const ctx = this.ctx;
     const w = this.canvas.clientWidth || 960;
     const h = this.canvas.clientHeight || 540;
+    this.syncEffectiveTransform();
+    const checkVisible = (wx: number, wy: number): boolean => this.isVisible(wx, wy);
 
-    // Rain-slicked night asphalt backdrop
-    ctx.fillStyle = '#0f1422';
-    ctx.fillRect(0, 0, w, h);
+    // 1. Rain-slicked night backdrop, subtle grid, and parallax city blocks
+    this.fx.drawBackdropAndCity(ctx, w, h, this.toScreen, this.effScale);
 
-    // Subtle cyberpunk city grid
-    ctx.strokeStyle = 'rgba(110, 140, 195, 0.07)';
-    ctx.lineWidth = 1;
-    const gridStep = 44;
-    for (let x = 0; x < w; x += gridStep) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-    for (let y = 0; y < h; y += gridStep) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
+    // 2. Wet-asphalt signal reflections & expanding circular raindrop splashes
+    this.fx.drawWetSurfaceAndSplashes(ctx, this.level.nodes, this.elapsedSec, this.toScreen, checkVisible);
+
+    // 3. Rotating fog-of-war radar sweep beam (drawn beneath roads & signal badges for readability)
+    const [px, py] = this.toScreen(this.playerX, this.playerY);
+    if (this.level.visibilityRadiusM !== null) {
+      const rPx = this.level.visibilityRadiusM * this.effScale;
+      this.fx.drawRadarSweep(ctx, px, py, rPx);
     }
 
-    // Draw road edges
+    // 4. Draw road edges
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
       const b = this.nodeMap.get(edge.to);
@@ -604,12 +632,15 @@ export class GreenWaveGame {
       ctx.restore();
     }
 
+    // 5. Glowing vehicle taillight ribbons above asphalt, below nodes & vehicles
+    this.fx.drawTaillightTrails(ctx, this.toScreen, checkVisible);
+
     // Highlight next clickable branch choices
     const anchor = this.targetNodeId ?? this.currentNodeId;
     const choices = this.finished ? [] : this.getChoiceNodes(anchor);
     const choiceIds = new Set(choices.map((c) => c.toNodeId));
 
-    // Draw nodes & live signal phase countdown rings
+    // 6. Draw nodes & live signal phase countdown rings
     for (const node of this.level.nodes) {
       const [nx, ny] = this.toScreen(node.x, node.y);
       const vis = this.isVisible(node.x, node.y);
@@ -664,7 +695,7 @@ export class GreenWaveGame {
       }
     }
 
-    // Draw Autonomous Rival Car (AutoCab AI)
+    // 7. Draw Autonomous Rival Car (AutoCab AI)
     const rival = this.getRivalPositionAt(this.elapsedSec);
     if (this.isVisible(rival.x, rival.y)) {
       const [rx, ry] = this.toScreen(rival.x, rival.y);
@@ -684,7 +715,6 @@ export class GreenWaveGame {
     }
 
     // Draw Player Taxi
-    const [px, py] = this.toScreen(this.playerX, this.playerY);
     ctx.save();
     ctx.translate(px, py);
     ctx.rotate(this.playerAngle);
@@ -709,9 +739,9 @@ export class GreenWaveGame {
     ctx.strokeRect(-11, -6.5, 22, 13);
     ctx.restore();
 
-    // Fog-of-war atmospheric radar ring on Lv.3+
+    // 8. Fog-of-war atmospheric outer darkness vignette & perimeter ring on Lv.3+
     if (this.level.visibilityRadiusM !== null) {
-      const rPx = this.level.visibilityRadiusM * this.scale;
+      const rPx = this.level.visibilityRadiusM * this.effScale;
       const fogGrad = ctx.createRadialGradient(px, py, rPx * 0.72, px, py, rPx * 1.12);
       fogGrad.addColorStop(0, 'rgba(10, 14, 24, 0)');
       fogGrad.addColorStop(1, 'rgba(10, 14, 24, 0.78)');
@@ -727,7 +757,10 @@ export class GreenWaveGame {
       ctx.setLineDash([]);
     }
 
-    // Floating feedback popups
+    // 9. Foreground slanted rain streaks & combo radial speed lines
+    this.fx.drawForegroundAtmosphere(ctx, w, h, px, py);
+
+    // 10. Floating feedback popups
     for (let i = this.popups.length - 1; i >= 0; i--) {
       const p = this.popups[i];
       p.age += 0.016;
@@ -752,6 +785,36 @@ export class GreenWaveGame {
     const dt = Math.max(0, Math.min((ts - this.lastTs) / 1000, 0.05));
     this.lastTs = ts;
     this.updatePhysics(dt);
+
+    const w = this.canvas.clientWidth || 960;
+    const h = this.canvas.clientHeight || 540;
+    const rival = this.getRivalPositionAt(this.elapsedSec);
+    this.fx.update({
+      dt,
+      width: w,
+      height: h,
+      playerX: this.playerX,
+      playerY: this.playerY,
+      playerAngle: this.playerAngle,
+      speedMps: this.speedMps,
+      rivalX: rival.x,
+      rivalY: rival.y,
+      rivalVisible: this.isVisible(rival.x, rival.y),
+      greenCombo: this.greenCombo,
+      coasting: this.coastHeld,
+      finished: this.finished,
+      elapsedSec: this.elapsedSec
+    });
+
+    this.audio.updateDrivingState({
+      speedMps: this.speedMps,
+      maxSpeedMps: CONDITION_SPECS.express.defaultSpeedMps,
+      coasting: this.coastHeld,
+      greenCombo: this.greenCombo,
+      active: Boolean(this.targetNodeId || this.elapsedSec > 0),
+      finished: this.finished
+    });
+
     this.render();
     this.emitTelemetry();
   };
@@ -763,5 +826,7 @@ export class GreenWaveGame {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     this.canvas.removeEventListener('pointerdown', this.handleCanvasClick);
+    this.fx.dispose();
+    this.audio.dispose();
   }
 }
