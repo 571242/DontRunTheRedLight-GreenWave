@@ -39,11 +39,11 @@ app.innerHTML = `
         <button class="btn btn-sm" id="btn-demo" type="button">AI最优线示范</button>
         <button class="btn btn-sm" id="btn-mute" type="button">音效：开</button>
       </div>
-      <div class="telemetry-strip">
+      <div class="telemetry-strip" id="telemetry-strip" data-combo-tier="0">
         <span class="metric-chip storm-chip" id="chip-storm">天气 <strong id="m-storm">细雨</strong></span>
         <span class="metric-chip">时间 <strong id="m-time">0.0s</strong></span>
         <span class="metric-chip" id="chip-speed">车速 <strong id="m-speed">0 km/h</strong></span>
-        <span class="metric-chip" id="chip-combo">绿波连过 <strong id="m-combo">0</strong></span>
+        <span class="metric-chip" id="chip-combo" data-combo-tier="0">绿波连过 <strong id="m-combo">0</strong></span>
         <span class="metric-chip warn">刹停损耗 <strong id="m-loss">0.0s</strong></span>
       </div>
     </header>
@@ -100,8 +100,9 @@ document.body.appendChild(resultDialog);
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
 const topBar = document.getElementById('top-bar')!;
 const levelSelect = document.getElementById('level-select') as HTMLSelectElement;
-const chipSpeed = document.getElementById('chip-speed')!;
-const chipCombo = document.getElementById('chip-combo')!;
+const telemetryStrip = document.getElementById('telemetry-strip') as HTMLElement;
+const chipSpeed = document.getElementById('chip-speed') as HTMLElement;
+const chipCombo = document.getElementById('chip-combo') as HTMLElement;
 const mStorm = document.getElementById('m-storm')!;
 const mTime = document.getElementById('m-time')!;
 const mSpeed = document.getElementById('m-speed')!;
@@ -137,6 +138,11 @@ const game = new GreenWaveGame(canvas, activeLevel, {
     mSpeed.textContent = `${t.speedKmh} km/h`;
     mCombo.textContent = `${t.greenCombo}`;
     mLoss.textContent = `${t.stopPenaltySec.toFixed(1)}s`;
+    const comboTier = t.finished ? '0' : String(Math.min(3, Math.max(0, t.greenCombo)));
+    if (telemetryStrip.dataset.comboTier !== comboTier) {
+      telemetryStrip.dataset.comboTier = comboTier;
+      chipCombo.dataset.comboTier = comboTier;
+    }
     chipSpeed.classList.toggle('coasting', t.coasting && !t.finished);
     chipCombo.classList.toggle('combo-hot', t.greenCombo >= 2 && !t.finished);
     chipCombo.classList.toggle('combo-surge', t.greenCombo >= 4 && !t.finished);
@@ -195,6 +201,9 @@ const btnMute = document.getElementById('btn-mute')!;
 btnMute.addEventListener('click', () => {
   const next = !game.getAudio().isMuted();
   game.getAudio().setMuted(next);
+  if (!next) {
+    game.getAudio().unlock();
+  }
   btnMute.textContent = next ? '音效：关' : '音效：开';
 });
 

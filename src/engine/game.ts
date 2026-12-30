@@ -97,6 +97,7 @@ export class GreenWaveGame {
   private effOffsetX = 0;
   private effOffsetY = 0;
   private popups: FloatingPopup[] = [];
+  private animTimeSec = 0;
   private rafId = 0;
   private lastTs = 0;
   private disposed = false;
@@ -159,6 +160,7 @@ export class GreenWaveGame {
     this.launchDelayRemaining = 0;
     this.waitingAtRed = false;
     this.segmentStoppedAtRed = false;
+    this.coastHeld = false;
     this.autoCoast = false;
     this.autoQueue = [];
     this.finished = false;
@@ -501,6 +503,7 @@ export class GreenWaveGame {
       if (this.currentNodeId === this.level.destinationId) {
         this.finished = true;
         this.won = this.elapsedSec <= this.rivalRun.totalTimeSec;
+        this.audio.silenceContinuous();
         this.audio.playFinish(this.won);
         this.onFinish({
           won: this.won,
@@ -583,7 +586,7 @@ export class GreenWaveGame {
       this.fx.drawRadarSweep(ctx, px, py, rPx);
     }
 
-    // 4. Draw road edges
+    // 4. Draw road edges (casings & condition strokes; speed badges drawn later above rain/glow)
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
       const b = this.nodeMap.get(edge.to);
@@ -615,20 +618,6 @@ export class GreenWaveGame {
       ctx.lineTo(bx, by);
       ctx.stroke();
       ctx.setLineDash([]);
-
-      // Speed limit tag inside visibility
-      if (midVis) {
-        const mx = (ax + bx) * 0.5;
-        const my = (ay + by) * 0.5;
-        const kmh = Math.round(getEffectiveSpeedLimit(edge, this.elapsedSec) * 3.6);
-        ctx.fillStyle = 'rgba(12, 16, 28, 0.85)';
-        ctx.fillRect(mx - 22, my - 10, 44, 18);
-        ctx.fillStyle = spec.color;
-        ctx.font = '600 10px ui-monospace, Consolas, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(`${kmh}`, mx, my - 1);
-      }
       ctx.restore();
     }
 
@@ -640,7 +629,7 @@ export class GreenWaveGame {
     const choices = this.finished ? [] : this.getChoiceNodes(anchor);
     const choiceIds = new Set(choices.map((c) => c.toNodeId));
 
-    // 6. Draw nodes & live signal phase countdown rings
+    // 6. Draw node choice rings & core circles (signal countdowns & labels drawn in crisp pass above rain)
     for (const node of this.level.nodes) {
       const [nx, ny] = this.toScreen(node.x, node.y);
       const vis = this.isVisible(node.x, node.y);
@@ -651,31 +640,12 @@ export class GreenWaveGame {
 
       // Pulsing target ring for selectable next intersections
       if (isChoice) {
-        const pulse = 18 + Math.sin(this.elapsedSec * 7) * 3;
+        const pulse = 18 + Math.sin(this.animTimeSec * 7) * 3;
         ctx.strokeStyle = isQueued ? '#ffe066' : 'rgba(56, 232, 255, 0.85)';
         ctx.lineWidth = isQueued ? 3.5 : 2.2;
         ctx.beginPath();
         ctx.arc(nx, ny, pulse, 0, Math.PI * 2);
         ctx.stroke();
-      }
-
-      // Signal countdown arc
-      if (node.signal && vis) {
-        const sig = getSignalState(node.signal, this.elapsedSec);
-        const totalPhase = sig.isGreen ? node.signal.greenSec : node.signal.redSec;
-        const frac = Math.max(0, Math.min(1, sig.phaseRemainingSec / totalPhase));
-        ctx.strokeStyle = sig.isGreen ? '#32f59a' : '#ff4d6d';
-        ctx.lineWidth = 4;
-        ctx.beginPath();
-        ctx.arc(nx, ny, 14, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
-        ctx.stroke();
-
-        // Numeric countdown seconds
-        ctx.fillStyle = sig.isGreen ? '#9dffce' : '#ff9db0';
-        ctx.font = '700 10px ui-monospace, Consolas, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(`${Math.ceil(sig.phaseRemainingSec)}s`, nx, ny - 23);
       }
 
       // Node core circle
@@ -686,13 +656,6 @@ export class GreenWaveGame {
       ctx.arc(nx, ny, isOrigin || isDest ? 10 : 7.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-
-      if (node.label && (vis || isOrigin || isDest)) {
-        ctx.fillStyle = isDest ? '#ffe066' : 'rgba(226, 236, 255, 0.88)';
-        ctx.font = '600 11px "Segoe UI", "PingFang SC", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(node.label, nx, ny + 22);
-      }
     }
 
     // 7. Draw Autonomous Rival Car (AutoCab AI)
@@ -707,10 +670,6 @@ export class GreenWaveGame {
       ctx.arc(rx, ry, 8.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = '#e9d5ff';
-      ctx.font = '700 10px ui-monospace, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('AI车', rx, ry - 14);
       ctx.restore();
     }
 
@@ -737,6 +696,13 @@ export class GreenWaveGame {
     ctx.lineWidth = 2;
     ctx.fillRect(-11, -6.5, 22, 13);
     ctx.strokeRect(-11, -6.5, 22, 13);
+
+    // Brightened brake/taillights when coasting or stopped at red
+    if (this.coastHeld || this.waitingAtRed) {
+      ctx.fillStyle = '#ff3860';
+      ctx.fillRect(-12, -5.5, 2.5, 3.2);
+      ctx.fillRect(-12, 2.3, 2.5, 3.2);
+    }
     ctx.restore();
 
     // 8. Fog-of-war atmospheric outer darkness vignette & perimeter ring on Lv.3+
@@ -757,10 +723,82 @@ export class GreenWaveGame {
       ctx.setLineDash([]);
     }
 
-    // 9. Foreground slanted rain streaks & combo radial speed lines
+    // 9. Foreground slanted rain streaks & combo radial speed lines (below tactical text/badges)
     this.fx.drawForegroundAtmosphere(ctx, w, h, px, py);
 
-    // 10. Floating feedback popups
+    // 10. Crisp tactical readability pass: speed limit badges, signal countdowns, labels
+    for (const edge of this.level.edges) {
+      const a = this.nodeMap.get(edge.from);
+      const b = this.nodeMap.get(edge.to);
+      if (!a || !b) continue;
+      const midWx = (a.x + b.x) * 0.5;
+      const midWy = (a.y + b.y) * 0.5;
+      const midVis = this.isVisible(midWx, midWy) || this.isVisible(a.x, a.y) || this.isVisible(b.x, b.y);
+      if (!midVis) continue;
+      const [ax, ay] = this.toScreen(a.x, a.y);
+      const [bx, by] = this.toScreen(b.x, b.y);
+      const mx = (ax + bx) * 0.5;
+      const my = (ay + by) * 0.5;
+      const cond = getEffectiveCondition(edge, this.elapsedSec);
+      const spec = CONDITION_SPECS[cond];
+      const kmh = Math.round(getEffectiveSpeedLimit(edge, this.elapsedSec) * 3.6);
+      const inFogEdge = this.level.visibilityRadiusM !== null && !this.isVisible(midWx, midWy);
+
+      ctx.save();
+      if (inFogEdge) ctx.globalAlpha = 0.45;
+      ctx.fillStyle = 'rgba(12, 16, 28, 0.88)';
+      ctx.fillRect(mx - 22, my - 10, 44, 18);
+      ctx.fillStyle = spec.color;
+      ctx.font = '600 10px ui-monospace, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${kmh}`, mx, my - 1);
+      ctx.restore();
+    }
+
+    for (const node of this.level.nodes) {
+      const [nx, ny] = this.toScreen(node.x, node.y);
+      const vis = this.isVisible(node.x, node.y);
+      const isOrigin = node.id === this.level.originId;
+      const isDest = node.id === this.level.destinationId;
+
+      // Signal countdown arc & numeric countdown seconds
+      if (node.signal && vis) {
+        const sig = getSignalState(node.signal, this.elapsedSec);
+        const totalPhase = sig.isGreen ? node.signal.greenSec : node.signal.redSec;
+        const frac = Math.max(0, Math.min(1, sig.phaseRemainingSec / totalPhase));
+        ctx.strokeStyle = sig.isGreen ? '#32f59a' : '#ff4d6d';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(nx, ny, 14, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+        ctx.stroke();
+
+        ctx.fillStyle = sig.isGreen ? '#9dffce' : '#ff9db0';
+        ctx.font = '700 10px ui-monospace, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${Math.ceil(sig.phaseRemainingSec)}s`, nx, ny - 23);
+      }
+
+      if (node.label && (vis || isOrigin || isDest)) {
+        ctx.fillStyle = isDest ? '#ffe066' : 'rgba(226, 236, 255, 0.92)';
+        ctx.font = '600 11px "Segoe UI", "PingFang SC", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(node.label, nx, ny + 22);
+      }
+    }
+
+    if (this.isVisible(rival.x, rival.y)) {
+      const [rx, ry] = this.toScreen(rival.x, rival.y);
+      ctx.save();
+      ctx.fillStyle = '#e9d5ff';
+      ctx.font = '700 10px ui-monospace, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('AI车', rx, ry - 14);
+      ctx.restore();
+    }
+
+    // 11. Floating feedback popups
     for (let i = this.popups.length - 1; i >= 0; i--) {
       const p = this.popups[i];
       p.age += 0.016;
@@ -785,7 +823,7 @@ export class GreenWaveGame {
     const dt = Math.max(0, Math.min((ts - this.lastTs) / 1000, 0.05));
     this.lastTs = ts;
     this.updatePhysics(dt);
-
+    this.animTimeSec += dt;
     const w = this.canvas.clientWidth || 960;
     const h = this.canvas.clientHeight || 540;
     const rival = this.getRivalPositionAt(this.elapsedSec);
@@ -814,7 +852,6 @@ export class GreenWaveGame {
       active: Boolean(this.targetNodeId || this.elapsedSec > 0),
       finished: this.finished
     });
-
     this.render();
     this.emitTelemetry();
   };
