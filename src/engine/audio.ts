@@ -11,6 +11,7 @@ export class GameAudio {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private muted = false;
+  private unlocked = false;
   private disposed = false;
 
   // Level atmosphere parameters
@@ -54,114 +55,125 @@ export class GameAudio {
       }
     }
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+      try {
+        void this.ctx.resume().catch(() => {});
+      } catch {
+        return null;
+      }
     }
     return this.ctx;
   }
 
   private ensureContinuousBuses(ctx: AudioContext): void {
     if (this.continuousReady || !this.masterGain) return;
-    const now = ctx.currentTime;
+    try {
+      const now = ctx.currentTime;
 
-    // 1. Speed-reactive engine hum bus
-    const engineFilter = ctx.createBiquadFilter();
-    engineFilter.type = 'lowpass';
-    engineFilter.frequency.setValueAtTime(140, now);
-    engineFilter.Q.setValueAtTime(1.4, now);
+      // 1. Speed-reactive engine hum bus
+      const engineFilter = ctx.createBiquadFilter();
+      engineFilter.type = 'lowpass';
+      engineFilter.frequency.setValueAtTime(140, now);
+      engineFilter.Q.setValueAtTime(1.4, now);
 
-    const engineGain = ctx.createGain();
-    engineGain.gain.setValueAtTime(0, now);
+      const engineGain = ctx.createGain();
+      engineGain.gain.setValueAtTime(0, now);
 
-    const engineOscMain = ctx.createOscillator();
-    engineOscMain.type = 'sawtooth';
-    engineOscMain.frequency.setValueAtTime(52, now);
+      const engineOscMain = ctx.createOscillator();
+      engineOscMain.type = 'sawtooth';
+      engineOscMain.frequency.setValueAtTime(52, now);
 
-    const engineOscSub = ctx.createOscillator();
-    engineOscSub.type = 'triangle';
-    engineOscSub.frequency.setValueAtTime(26, now);
+      const engineOscSub = ctx.createOscillator();
+      engineOscSub.type = 'triangle';
+      engineOscSub.frequency.setValueAtTime(26, now);
 
-    const subMix = ctx.createGain();
-    subMix.gain.setValueAtTime(0.65, now);
+      const subMix = ctx.createGain();
+      subMix.gain.setValueAtTime(0.65, now);
 
-    engineOscMain.connect(engineFilter);
-    engineOscSub.connect(subMix);
-    subMix.connect(engineFilter);
-    engineFilter.connect(engineGain);
-    engineGain.connect(this.masterGain);
+      engineOscMain.connect(engineFilter);
+      engineOscSub.connect(subMix);
+      subMix.connect(engineFilter);
+      engineFilter.connect(engineGain);
+      engineGain.connect(this.masterGain);
 
-    engineOscMain.start(now);
-    engineOscSub.start(now);
+      engineOscMain.start(now);
+      engineOscSub.start(now);
 
-    this.engineOscMain = engineOscMain;
-    this.engineOscSub = engineOscSub;
-    this.engineFilter = engineFilter;
-    this.engineGain = engineGain;
+      this.engineOscMain = engineOscMain;
+      this.engineOscSub = engineOscSub;
+      this.engineFilter = engineFilter;
+      this.engineGain = engineGain;
 
-    // 2. Procedural white-noise rain ambience bus via reusable AudioBuffer
-    if (!this.rainBuffer) {
-      const sampleRate = ctx.sampleRate || 44100;
-      const length = Math.floor(sampleRate * 2);
-      const noiseBuffer = ctx.createBuffer(1, length, sampleRate);
-      const data = noiseBuffer.getChannelData(0);
-      for (let i = 0; i < length; i++) {
-        data[i] = Math.random() * 2 - 1;
+      // 2. Procedural white-noise rain ambience bus via reusable AudioBuffer
+      if (!this.rainBuffer) {
+        const sampleRate = ctx.sampleRate || 44100;
+        const length = Math.floor(sampleRate * 2);
+        const noiseBuffer = ctx.createBuffer(1, length, sampleRate);
+        const data = noiseBuffer.getChannelData(0);
+        for (let i = 0; i < length; i++) {
+          data[i] = Math.random() * 2 - 1;
+        }
+        this.rainBuffer = noiseBuffer;
       }
-      this.rainBuffer = noiseBuffer;
+
+      const rainSource = ctx.createBufferSource();
+      rainSource.buffer = this.rainBuffer;
+      rainSource.loop = true;
+
+      const rainFilter = ctx.createBiquadFilter();
+      rainFilter.type = 'bandpass';
+      rainFilter.frequency.setValueAtTime(950, now);
+      rainFilter.Q.setValueAtTime(0.75, now);
+
+      const rainGain = ctx.createGain();
+      rainGain.gain.setValueAtTime(0, now);
+
+      rainSource.connect(rainFilter);
+      rainFilter.connect(rainGain);
+      rainGain.connect(this.masterGain);
+      rainSource.start(now);
+
+      this.rainSource = rainSource;
+      this.rainFilter = rainFilter;
+      this.rainGain = rainGain;
+
+      // 3. Harmonic green-wave combo synth pad bus (D minor 9 voicing)
+      const padFilter = ctx.createBiquadFilter();
+      padFilter.type = 'lowpass';
+      padFilter.frequency.setValueAtTime(620, now);
+      padFilter.Q.setValueAtTime(0.8, now);
+
+      const padGain = ctx.createGain();
+      padGain.gain.setValueAtTime(0, now);
+
+      const baseFreqs = [146.83, 220.0, 261.63, 329.63]; // D3, A3, C4, E4
+      const oscs: OscillatorNode[] = [];
+      for (let i = 0; i < baseFreqs.length; i++) {
+        const osc = ctx.createOscillator();
+        osc.type = i % 2 === 0 ? 'triangle' : 'sine';
+        osc.frequency.setValueAtTime(baseFreqs[i], now);
+        osc.detune.setValueAtTime((i - 1.5) * 4, now);
+        osc.connect(padFilter);
+        osc.start(now);
+        oscs.push(osc);
+      }
+
+      padFilter.connect(padGain);
+      padGain.connect(this.masterGain);
+
+      this.padOscs = oscs;
+      this.padFilter = padFilter;
+      this.padGain = padGain;
+
+      this.continuousReady = true;
+    } catch {
+      // ignore Web Audio initialization errors in headless/restricted environments
     }
-
-    const rainSource = ctx.createBufferSource();
-    rainSource.buffer = this.rainBuffer;
-    rainSource.loop = true;
-
-    const rainFilter = ctx.createBiquadFilter();
-    rainFilter.type = 'bandpass';
-    rainFilter.frequency.setValueAtTime(950, now);
-    rainFilter.Q.setValueAtTime(0.75, now);
-
-    const rainGain = ctx.createGain();
-    rainGain.gain.setValueAtTime(0, now);
-
-    rainSource.connect(rainFilter);
-    rainFilter.connect(rainGain);
-    rainGain.connect(this.masterGain);
-    rainSource.start(now);
-
-    this.rainSource = rainSource;
-    this.rainFilter = rainFilter;
-    this.rainGain = rainGain;
-
-    // 3. Harmonic green-wave combo synth pad bus (D minor 9 voicing)
-    const padFilter = ctx.createBiquadFilter();
-    padFilter.type = 'lowpass';
-    padFilter.frequency.setValueAtTime(620, now);
-    padFilter.Q.setValueAtTime(0.8, now);
-
-    const padGain = ctx.createGain();
-    padGain.gain.setValueAtTime(0, now);
-
-    const baseFreqs = [146.83, 220.0, 261.63, 329.63]; // D3, A3, C4, E4
-    const oscs: OscillatorNode[] = [];
-    for (let i = 0; i < baseFreqs.length; i++) {
-      const osc = ctx.createOscillator();
-      osc.type = i % 2 === 0 ? 'triangle' : 'sine';
-      osc.frequency.setValueAtTime(baseFreqs[i], now);
-      osc.detune.setValueAtTime((i - 1.5) * 4, now);
-      osc.connect(padFilter);
-      osc.start(now);
-      oscs.push(osc);
-    }
-
-    padFilter.connect(padGain);
-    padGain.connect(this.masterGain);
-
-    this.padOscs = oscs;
-    this.padFilter = padFilter;
-    this.padGain = padGain;
-
-    this.continuousReady = true;
   }
 
+  /** Call from user gesture handlers (pointerdown / keydown / click) to satisfy browser autoplay policy. */
   public unlock(): void {
+    this.unlocked = true;
+    if (this.muted) return;
     const ctx = this.ensure();
     if (!ctx) return;
     this.ensureContinuousBuses(ctx);
@@ -174,11 +186,15 @@ export class GameAudio {
   public setMuted(m: boolean): void {
     this.muted = m;
     if (this.ctx && this.masterGain) {
-      const now = this.ctx.currentTime;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(m ? 0 : 1, now, 0.04);
-      if (!m && this.ctx.state === 'suspended') {
-        void this.ctx.resume().catch(() => {});
+      try {
+        const now = this.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setTargetAtTime(m ? 0 : 1, now, 0.03);
+        if (!m && this.unlocked && this.ctx.state === 'suspended') {
+          void this.ctx.resume().catch(() => {});
+        }
+      } catch {
+        // ignore
       }
     }
   }
@@ -189,7 +205,7 @@ export class GameAudio {
   }
 
   public updateDrivingState(state: DrivingAudioState): void {
-    if (this.disposed || this.muted || !this.ctx || this.ctx.state !== 'running') {
+    if (this.disposed || this.muted || !this.unlocked || !this.ctx || this.ctx.state !== 'running') {
       this.wasCoasting = state.coasting;
       return;
     }
@@ -199,65 +215,81 @@ export class GameAudio {
     }
     if (!this.continuousReady) return;
 
-    const now = this.ctx.currentTime;
-    const speedRatio = Math.max(0, Math.min(1, state.speedMps / Math.max(state.maxSpeedMps, 1)));
+    try {
+      const now = this.ctx.currentTime;
+      const speedRatio = Math.max(0, Math.min(1, state.speedMps / Math.max(state.maxSpeedMps, 1)));
 
-    // Engine hum tracks vehicle speed and dips gently during coasting
-    if (this.engineOscMain && this.engineOscSub && this.engineFilter && this.engineGain) {
-      const coastDip = state.coasting ? 0.86 : 1.0;
-      const mainFreq = (48 + speedRatio * 74) * coastDip;
-      this.engineOscMain.frequency.setTargetAtTime(mainFreq, now, 0.08);
-      this.engineOscSub.frequency.setTargetAtTime(mainFreq * 0.5, now, 0.08);
-      this.engineFilter.frequency.setTargetAtTime((120 + speedRatio * 290) * coastDip, now, 0.09);
+      // Engine hum tracks vehicle speed and dips gently during coasting
+      if (this.engineOscMain && this.engineOscSub && this.engineFilter && this.engineGain) {
+        const coastDip = state.coasting ? 0.86 : 1.0;
+        const mainFreq = (48 + speedRatio * 74) * coastDip;
+        this.engineOscMain.frequency.setTargetAtTime(mainFreq, now, 0.08);
+        this.engineOscSub.frequency.setTargetAtTime(mainFreq * 0.5, now, 0.08);
+        this.engineFilter.frequency.setTargetAtTime((120 + speedRatio * 290) * coastDip, now, 0.09);
 
-      const targetEngineGain = state.finished
-        ? 0
-        : state.active
-          ? 0.012 + speedRatio * (state.coasting ? 0.018 : 0.032)
-          : 0.008;
-      this.engineGain.gain.setTargetAtTime(targetEngineGain, now, 0.1);
-    }
-
-    // Coasting deceleration cue on Space press while moving
-    if (state.coasting && !this.wasCoasting && state.speedMps >= 5 && !state.finished) {
-      if (now - this.lastCoastCueAt > 0.35) {
-        this.lastCoastCueAt = now;
-        this.playCoastCue(speedRatio);
+        const targetEngineGain = state.finished
+          ? 0
+          : state.active
+            ? 0.012 + speedRatio * (state.coasting ? 0.018 : 0.032)
+            : 0.008;
+        this.engineGain.gain.setTargetAtTime(targetEngineGain, now, 0.1);
       }
-    }
-    this.wasCoasting = state.coasting;
 
-    // Rainstorm ambience scales with level difficulty & fog
-    if (this.rainFilter && this.rainGain) {
-      const targetRainGain = 0.012 + this.difficulty * 0.009 + (this.hasFog ? 0.008 : 0);
-      const targetRainFreq = 1150 - this.difficulty * 115;
-      this.rainFilter.frequency.setTargetAtTime(Math.max(520, targetRainFreq), now, 0.25);
-      this.rainGain.gain.setTargetAtTime(targetRainGain, now, 0.22);
-    }
-
-    // Combo harmonic synth pads swell on green-wave combos >= 2
-    if (this.padFilter && this.padGain && this.padOscs.length === 4) {
-      if (state.greenCombo >= 2 && !state.finished) {
-        const tier = Math.min(state.greenCombo - 1, 5);
-        const transpose = Math.pow(2, Math.min(tier - 1, 4) * (2 / 12)); // gentle whole-step lift
-        const baseFreqs = [146.83, 220.0, 261.63, 329.63];
-        for (let i = 0; i < 4; i++) {
-          this.padOscs[i].frequency.setTargetAtTime(baseFreqs[i] * transpose, now, 0.22);
+      // Coasting deceleration cue on Space press while moving
+      if (state.coasting && !this.wasCoasting && state.speedMps >= 1.5 && !state.finished) {
+        if (now - this.lastCoastCueAt > 0.35) {
+          this.lastCoastCueAt = now;
+          this.playCoastCue(speedRatio);
         }
-        this.padFilter.frequency.setTargetAtTime(520 + tier * 170, now, 0.2);
-        this.padGain.gain.setTargetAtTime(0.016 + tier * 0.006, now, 0.22);
-      } else {
-        this.padGain.gain.setTargetAtTime(0, now, 0.18);
       }
+      this.wasCoasting = state.coasting;
+
+      // Rainstorm ambience scales with level difficulty & fog
+      if (this.rainFilter && this.rainGain) {
+        const targetRainGain = 0.012 + this.difficulty * 0.009 + (this.hasFog ? 0.008 : 0);
+        const targetRainFreq = 1150 - this.difficulty * 115;
+        this.rainFilter.frequency.setTargetAtTime(Math.max(520, targetRainFreq), now, 0.25);
+        this.rainGain.gain.setTargetAtTime(targetRainGain, now, 0.22);
+      }
+
+      // Combo harmonic synth pads swell on green-wave combos >= 2
+      if (this.padFilter && this.padGain && this.padOscs.length === 4) {
+        if (state.greenCombo >= 2 && !state.finished) {
+          const tier = Math.min(state.greenCombo - 1, 5);
+          const transpose = Math.pow(2, Math.min(tier - 1, 4) * (2 / 12)); // gentle whole-step lift
+          const baseFreqs = [146.83, 220.0, 261.63, 329.63];
+          for (let i = 0; i < 4; i++) {
+            this.padOscs[i].frequency.setTargetAtTime(baseFreqs[i] * transpose, now, 0.22);
+          }
+          this.padFilter.frequency.setTargetAtTime(520 + tier * 170, now, 0.2);
+          this.padGain.gain.setTargetAtTime(0.016 + tier * 0.006, now, 0.22);
+        } else {
+          this.padGain.gain.setTargetAtTime(0, now, 0.18);
+        }
+      }
+    } catch {
+      // ignore audio scheduling errors
+    }
+  }
+
+  /** Silences continuous engine and combo pad buses cleanly on finish/reset. */
+  public silenceContinuous(immediate = false): void {
+    if (!this.ctx || !this.continuousReady) return;
+    try {
+      const now = this.ctx.currentTime;
+      const tc = immediate ? 0.005 : 0.04;
+      this.engineGain?.gain.cancelScheduledValues(now);
+      this.engineGain?.gain.setTargetAtTime(0, now, tc);
+      this.padGain?.gain.cancelScheduledValues(now);
+      this.padGain?.gain.setTargetAtTime(0, now, tc);
+    } catch {
+      // ignore
     }
   }
 
   public reset(): void {
     this.wasCoasting = false;
-    if (!this.ctx || !this.continuousReady) return;
-    const now = this.ctx.currentTime;
-    this.engineGain?.gain.setTargetAtTime(0, now, 0.08);
-    this.padGain?.gain.setTargetAtTime(0, now, 0.08);
+    this.silenceContinuous(false);
   }
 
   public dispose(): void {
@@ -297,29 +329,47 @@ export class GameAudio {
     this.continuousReady = false;
 
     if (this.ctx) {
-      void this.ctx.close().catch(() => {});
+      try {
+        void this.ctx.close().catch(() => {});
+      } catch {
+        // ignore
+      }
       this.ctx = null;
     }
     this.masterGain = null;
   }
 
   private playCoastCue(speedRatio: number): void {
+    if (!this.unlocked) return;
     const ctx = this.ensure();
     if (!ctx || !this.masterGain) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    const startFreq = 260 + speedRatio * 140;
-    osc.frequency.setValueAtTime(startFreq, now);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(110, startFreq * 0.58), now + 0.18);
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.exponentialRampToValueAtTime(0.035, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
-    osc.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.22);
+    try {
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      osc.type = 'triangle';
+      const startFreq = 260 + speedRatio * 120;
+      osc.frequency.setValueAtTime(startFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(120, startFreq * 0.56), now + 0.19);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(480, now);
+      filter.frequency.exponentialRampToValueAtTime(220, now + 0.19);
+
+      gain.gain.setValueAtTime(0.0008, now);
+      gain.gain.exponentialRampToValueAtTime(0.04, now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.21);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.23);
+    } catch {
+      // ignore
+    }
   }
 
   public playGreenWave(combo: number): void {
