@@ -53,6 +53,131 @@ export function getRivalArchetypeMeta(levelOrArchetype: LevelSpec | RivalArchety
   return RIVAL_ARCHETYPE_META[archetype];
 }
 
+const rivalRunCache = new WeakMap<LevelSpec, RouteSimulationResult>();
+const balanceReportCache = new WeakMap<LevelSpec, LevelBalanceReport>();
+
+const TIME_BUCKET_SEC = 0.25;
+const SPEED_BUCKET_MPS = 1.0;
+const MAX_ASTAR_EXPANSIONS = 100_000;
+
+interface AdjacencyEntry {
+  edge: RoadEdge;
+  toNodeId: string;
+}
+
+interface AStarSearchState {
+  nodeId: string;
+  smartCoast: boolean;
+  t: number;
+  speed: number;
+  f: number;
+  path: string[];
+  bucketKey: string;
+}
+
+class MinHeap<T> {
+  private readonly items: T[] = [];
+  private readonly compare: (a: T, b: T) => number;
+
+  constructor(compare: (a: T, b: T) => number) {
+    this.compare = compare;
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(item: T): void {
+    this.items.push(item);
+    this.siftUp(this.items.length - 1);
+  }
+
+  pop(): T | undefined {
+    if (this.items.length === 0) return undefined;
+    const top = this.items[0];
+    const last = this.items.pop()!;
+    if (this.items.length > 0) {
+      this.items[0] = last;
+      this.siftDown(0);
+    }
+    return top;
+  }
+
+  private siftUp(index: number): void {
+    let idx = index;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (this.compare(this.items[idx], this.items[parent]) >= 0) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[parent];
+      this.items[parent] = tmp;
+      idx = parent;
+    }
+  }
+
+  private siftDown(index: number): void {
+    let idx = index;
+    const len = this.items.length;
+    while (true) {
+      const left = idx * 2 + 1;
+      const right = left + 1;
+      let smallest = idx;
+      if (left < len && this.compare(this.items[left], this.items[smallest]) < 0) {
+        smallest = left;
+      }
+      if (right < len && this.compare(this.items[right], this.items[smallest]) < 0) {
+        smallest = right;
+      }
+      if (smallest === idx) break;
+      const tmp = this.items[idx];
+      this.items[idx] = this.items[smallest];
+      this.items[smallest] = tmp;
+      idx = smallest;
+    }
+  }
+}
+
+function buildAdjacencyList(level: LevelSpec): Map<string, AdjacencyEntry[]> {
+  const adj = new Map<string, AdjacencyEntry[]>();
+  for (const node of level.nodes) {
+    adj.set(node.id, []);
+  }
+  for (const edge of level.edges) {
+    let fromList = adj.get(edge.from);
+    if (!fromList) {
+      fromList = [];
+      adj.set(edge.from, fromList);
+    }
+    fromList.push({ edge, toNodeId: edge.to });
+
+    if (edge.bidirectional !== false) {
+      let toList = adj.get(edge.to);
+      if (!toList) {
+        toList = [];
+        adj.set(edge.to, toList);
+      }
+      toList.push({ edge, toNodeId: edge.from });
+    }
+  }
+  return adj;
+}
+
+function makeDominanceBucketKey(nodeId: string, smartCoast: boolean, t: number, speed: number): string {
+  return `${nodeId}|${smartCoast ? 1 : 0}|${Math.floor(t / TIME_BUCKET_SEC)}|${Math.floor(speed / SPEED_BUCKET_MPS)}`;
+}
+
+function unreachableRun(): RouteSimulationResult {
+  return {
+    nodeIds: [],
+    totalTimeSec: Infinity,
+    totalDistanceM: Infinity,
+    redStops: 99,
+    greenWaves: 0,
+    stopPenaltySec: 999,
+    timeline: []
+  };
+}
+
 function findEdgeBetween(level: LevelSpec, fromId: string, toId: string): RoadEdge | undefined {
   for (const edge of level.edges) {
     if (edge.from === fromId && edge.to === toId) return edge;
@@ -258,65 +383,121 @@ export function findRivalPath(level: LevelSpec, archetype: RivalArchetype = getR
 }
 
 export function computeAutonomousRivalRun(level: LevelSpec): RouteSimulationResult {
+  const cached = rivalRunCache.get(level);
+  if (cached) return cached;
+
   const path = findRivalPath(level, getRivalArchetype(level));
-  return simulatePath(level, path, {
+  const result = simulatePath(level, path, {
     speedFactor: VEHICLE_PHYSICS.autoCabSpeedFactor,
     smartCoast: false,
     recordSamples: true
   });
+  rivalRunCache.set(level, result);
+  return result;
 }
 
 /**
- * Enumerates simple paths (capped at reasonable depth) with exact physics + signal timing
+ * Time-dependent label-setting A* search with exact incremental edge physics + signal timing
  * to find the fastest human-feasible route (testing both aggressive and smart-coast driving).
  */
 export function findOptimalHumanRun(level: LevelSpec): RouteSimulationResult {
-  const bestResult: { run: RouteSimulationResult | null } = { run: null };
-  const maxDepth = Math.min(level.nodes.length, 10);
+  const nodeMap = getNodeMap(level);
+  const originNode = nodeMap.get(level.originId);
+  const destNode = nodeMap.get(level.destinationId);
+  if (!originNode || !destNode) {
+    return unreachableRun();
+  }
 
-  const dfs = (currentId: string, visited: Set<string>, path: string[], elapsedEst: number) => {
-    if (bestResult.run && elapsedEst >= bestResult.run.totalTimeSec) return;
-    if (currentId === level.destinationId) {
-      for (const smartCoast of [false, true]) {
-        const sim = simulatePath(level, path, { speedFactor: 1.0, smartCoast, recordSamples: false });
-        if (!bestResult.run || sim.totalTimeSec < bestResult.run.totalTimeSec) {
-          bestResult.run = sim;
-        }
-      }
-      return;
+  const adjacency = buildAdjacencyList(level);
+  const maxNodes = level.nodes.length;
+
+  let maxEdgeSpeed = 1;
+  for (const edge of level.edges) {
+    const edgeSpeed = edge.speedLimit ?? CONDITION_SPECS[edge.condition].defaultSpeedMps;
+    if (edgeSpeed > maxEdgeSpeed) {
+      maxEdgeSpeed = edgeSpeed;
     }
-    if (path.length >= maxDepth) return;
+  }
 
-    const nodes = getNodeMap(level);
-    const curNode = nodes.get(currentId);
-    if (!curNode) return;
+  const heuristic = (node: RoadNode): number => edgeLengthMeters(node, destNode) / maxEdgeSpeed;
 
-    for (const { toNodeId } of getOutgoingEdges(level, currentId)) {
-      if (visited.has(toNodeId)) continue;
-      const nextNode = nodes.get(toNodeId);
+  const heap = new MinHeap<AStarSearchState>((a, b) => a.f - b.f || a.t - b.t);
+  const bestTimeByBucket = new Map<string, number>();
+
+  for (const smartCoast of [false, true]) {
+    const bucketKey = makeDominanceBucketKey(level.originId, smartCoast, 0, 0);
+    bestTimeByBucket.set(bucketKey, 0);
+    heap.push({
+      nodeId: level.originId,
+      smartCoast,
+      t: 0,
+      speed: 0,
+      f: heuristic(originNode),
+      path: [level.originId],
+      bucketKey
+    });
+  }
+
+  let expansions = 0;
+
+  while (heap.size > 0 && expansions < MAX_ASTAR_EXPANSIONS) {
+    const cur = heap.pop()!;
+    const bucketBest = bestTimeByBucket.get(cur.bucketKey);
+    if (bucketBest !== undefined && cur.t > bucketBest) {
+      continue;
+    }
+
+    if (cur.nodeId === level.destinationId) {
+      return simulatePath(level, cur.path, {
+        speedFactor: 1.0,
+        smartCoast: cur.smartCoast,
+        recordSamples: false
+      });
+    }
+
+    if (cur.path.length >= maxNodes) {
+      continue;
+    }
+
+    expansions++;
+    const curNode = nodeMap.get(cur.nodeId);
+    if (!curNode) continue;
+
+    const outgoing = adjacency.get(cur.nodeId);
+    if (!outgoing) continue;
+
+    for (const { edge, toNodeId } of outgoing) {
+      if (cur.path.includes(toNodeId)) continue;
+      const nextNode = nodeMap.get(toNodeId);
       if (!nextNode) continue;
-      const minEdgeTime = edgeLengthMeters(curNode, nextNode) / 24.0;
-      visited.add(toNodeId);
-      path.push(toNodeId);
-      dfs(toNodeId, visited, path, elapsedEst + minEdgeTime);
-      path.pop();
-      visited.delete(toNodeId);
-    }
-  };
 
-  dfs(level.originId, new Set([level.originId]), [level.originId], 0);
+      const step = simulateEdgeTraversal(curNode, nextNode, edge, cur.t, cur.speed, {
+        speedFactor: 1.0,
+        smartCoast: cur.smartCoast,
+        recordSamples: false
+      });
+      const nextT = step.exitTimeSec;
+      const nextSpeed = step.exitSpeedMps;
+      const nextBucketKey = makeDominanceBucketKey(toNodeId, cur.smartCoast, nextT, nextSpeed);
+      const prevBest = bestTimeByBucket.get(nextBucketKey);
+      if (prevBest !== undefined && nextT >= prevBest) {
+        continue;
+      }
 
-  return (
-    bestResult.run ?? {
-      nodeIds: [],
-      totalTimeSec: Infinity,
-      totalDistanceM: Infinity,
-      redStops: 99,
-      greenWaves: 0,
-      stopPenaltySec: 999,
-      timeline: []
+      bestTimeByBucket.set(nextBucketKey, nextT);
+      heap.push({
+        nodeId: toNodeId,
+        smartCoast: cur.smartCoast,
+        t: nextT,
+        speed: nextSpeed,
+        f: nextT + heuristic(nextNode),
+        path: [...cur.path, toNodeId],
+        bucketKey: nextBucketKey
+      });
     }
-  );
+  }
+
+  return unreachableRun();
 }
 
 /**
@@ -325,6 +506,9 @@ export function findOptimalHumanRun(level: LevelSpec): RouteSimulationResult {
  * rather than letting players win effortlessly by holding straight.
  */
 export function evaluateLevelBalance(level: LevelSpec): LevelBalanceReport {
+  const cached = balanceReportCache.get(level);
+  if (cached) return cached;
+
   const reasons: string[] = [];
   const naivePath = findShortestDistancePath(level);
   const connected = naivePath.length >= 2;
@@ -362,7 +546,7 @@ export function evaluateLevelBalance(level: LevelSpec): LevelBalanceReport {
     reasons.push('Optimal path equals naive shortest path without major green-wave coasting payoff');
   }
 
-  return {
+  const report: LevelBalanceReport = {
     levelId: level.id,
     connected,
     tOpt,
@@ -378,4 +562,6 @@ export function evaluateLevelBalance(level: LevelSpec): LevelBalanceReport {
     reasons,
     passed: reasons.length === 0
   };
+  balanceReportCache.set(level, report);
+  return report;
 }
