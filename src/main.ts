@@ -4,6 +4,7 @@ import { GreenWaveGame, type FinishSummary, type GameStatusEvent, type LiveTelem
 import { renderRouteMinimap } from './engine/minimap';
 import { findLevelById, getAllLevels } from './levels/registry';
 import { CONDITION_SPECS } from './sim/physics';
+import { getRivalArchetype, getRivalArchetypeMeta } from './sim/solver';
 import type { LevelSpec } from './sim/types';
 
 declare global {
@@ -79,6 +80,9 @@ app.innerHTML = `
           <h2 style="margin:0;font-size:0.84rem;font-weight:700" id="level-headline">${activeLevel.title}</h2>
           <div style="font-size:0.75rem;color:var(--muted);margin-top:2px" id="level-vis-tag"></div>
           <div class="level-career-tag" id="level-career-tag"></div>
+          <div class="rival-meta-row">
+            <span class="rival-badge" id="level-rival-badge" data-archetype="${getRivalArchetype(activeLevel)}"></span>
+          </div>
           <div class="bar-row">
             <span id="label-player" style="color:var(--amber)">你的出租车</span>
             <div class="bar-track" id="track-player" role="progressbar" aria-labelledby="label-player" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0%"><div class="bar-fill player" id="bar-player" style="width:0%"></div></div>
@@ -157,6 +161,7 @@ const pctAuto = document.getElementById('pct-auto')!;
 const levelHeadline = document.getElementById('level-headline')!;
 const levelVisTag = document.getElementById('level-vis-tag')!;
 const levelCareerTag = document.getElementById('level-career-tag')!;
+const levelRivalBadge = document.getElementById('level-rival-badge')!;
 const levelTip = document.getElementById('level-tip')!;
 
 const SUMMARY_THROTTLE_MS = 2000;
@@ -257,6 +262,10 @@ function updateLevelMetaUI(announce = false): void {
   } else {
     levelCareerTag.textContent = '生涯纪录：尚无完赛成绩';
   }
+  const rivalMeta = getRivalArchetypeMeta(activeLevel);
+  levelRivalBadge.dataset.archetype = rivalMeta.id;
+  levelRivalBadge.textContent = `无人车策略 · ${rivalMeta.label}`;
+  levelRivalBadge.title = rivalMeta.description;
   levelTip.textContent = activeLevel.tips;
   refreshLevelSelectOptions();
   levelSelect.value = activeLevel.id;
@@ -374,9 +383,10 @@ game = new GreenWaveGame(canvas, activeLevel, {
     }
     careerBannerEl.innerHTML = badges.join('');
 
+    const rivalMeta = getRivalArchetypeMeta(summary.rivalArchetype);
     gridEl.innerHTML = `
       <div class="result-stat"><small>你的送达时间</small><strong>${summary.playerTimeSec.toFixed(2)}s</strong></div>
-      <div class="result-stat"><small>无人驾驶对手</small><strong style="color:var(--purple)">${summary.autoTimeSec.toFixed(2)}s</strong></div>
+      <div class="result-stat"><small class="result-stat-label"><span>无人驾驶对手</span><span class="rival-badge rival-badge-sm" id="res-rival-badge" data-archetype="${rivalMeta.id}" title="${rivalMeta.description}">${rivalMeta.label}</span></small><strong style="color:var(--purple)">${summary.autoTimeSec.toFixed(2)}s</strong></div>
       <div class="result-stat"><small>理论最优参考</small><strong style="color:var(--green)">${summary.optimalTimeSec.toFixed(2)}s</strong></div>
       <div class="result-stat"><small>红灯刹停 / 损耗</small><strong style="color:var(--red)">${summary.redStops} 次 / ${summary.stopPenaltySec}s</strong></div>
     `;

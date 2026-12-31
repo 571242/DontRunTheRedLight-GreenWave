@@ -408,6 +408,53 @@ select:focus-visible {
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
+.rival-meta-row {
+  display: flex;
+  align-items: center;
+  margin-top: 5px;
+}
+
+.rival-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #e9d5ff;
+  background: rgba(192, 132, 252, 0.16);
+  border: 1px solid rgba(192, 132, 252, 0.48);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.rival-badge[data-archetype='gps_shortest'] {
+  color: #d8b4fe;
+  background: rgba(168, 85, 247, 0.12);
+  border-color: rgba(192, 132, 252, 0.36);
+}
+
+.rival-badge[data-archetype='signal_avg'],
+.rival-badge[data-archetype='adaptive_cautious'] {
+  color: #f3e8ff;
+  background: rgba(192, 132, 252, 0.24);
+  border-color: rgba(216, 180, 254, 0.65);
+}
+
+.rival-badge-sm {
+  padding: 1px 6px;
+  font-size: 0.68rem;
+}
+
+.result-stat small.result-stat-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
 dialog {
   width: min(560px, calc(100vw - 24px));
   max-height: calc(100vh - 24px);

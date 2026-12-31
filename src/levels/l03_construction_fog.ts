@@ -8,6 +8,7 @@ const level03: LevelSpec = {
   difficulty: 3,
   visibilityRadiusM: 210,
   predictHorizonSec: 5,
+  rivalArchetype: 'static_speed',
   originId: 'start',
   destinationId: 'dest',
   nodes: [
