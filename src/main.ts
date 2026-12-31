@@ -37,6 +37,16 @@ function formatLevelOptionLabel(level: LevelSpec, record: LevelCareerRecord | nu
   return `${level.title} · ${statusIcon} ${record.bestTimeSec.toFixed(2)}s${medalIcon}`;
 }
 
+function renderLegendSwatch(condKey: string, spec: (typeof CONDITION_SPECS)[keyof typeof CONDITION_SPECS]): string {
+  const strokeWidth = Math.min(spec.widthPx, 7);
+  const lineCap = spec.dashPattern.length > 0 ? 'butt' : 'round';
+  const dashAttr = spec.dashPattern.length > 0 ? ` stroke-dasharray="${spec.dashPattern.join(' ')}"` : '';
+  const centerRail = spec.centerLine
+    ? '<line x1="2" y1="6" x2="32" y2="6" stroke="#e6fcff" stroke-width="1.8" stroke-linecap="round" />'
+    : '';
+  return `<svg class="legend-swatch" data-condition="${condKey}" width="34" height="12" viewBox="0 0 34 12" aria-hidden="true" focusable="false"><line x1="1" y1="6" x2="33" y2="6" stroke="${spec.color}" stroke-width="${strokeWidth}" stroke-linecap="${lineCap}"${dashAttr} />${centerRail}</svg>`;
+}
+
 const app = document.getElementById('app')!;
 app.innerHTML = `
   <div class="app-layout">
@@ -81,10 +91,10 @@ app.innerHTML = `
           </div>
         </div>
         <ul class="legend-card" aria-label="路况图例">
-          ${Object.values(CONDITION_SPECS)
+          ${Object.entries(CONDITION_SPECS)
             .map(
-              (s) =>
-                `<li><i class="legend-dot" aria-hidden="true" style="background:${s.color}"></i>${s.label} ${Math.round(s.defaultSpeedMps * 3.6)}km/h</li>`
+              ([key, s]) =>
+                `<li class="legend-item">${renderLegendSwatch(key, s)}${s.label} ${Math.round(s.defaultSpeedMps * 3.6)}km/h</li>`
             )
             .join('')}
         </ul>
