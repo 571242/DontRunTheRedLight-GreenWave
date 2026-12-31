@@ -1,11 +1,57 @@
 import {
+  CONDITION_SPECS,
   VEHICLE_PHYSICS,
   edgeLengthMeters,
   getNodeMap,
   getOutgoingEdges,
   simulateEdgeTraversal
 } from './physics';
-import type { LevelBalanceReport, LevelSpec, RoadEdge, RouteSimulationResult } from './types';
+import type {
+  LevelBalanceReport,
+  LevelSpec,
+  RivalArchetype,
+  RoadEdge,
+  RoadNode,
+  RouteSimulationResult
+} from './types';
+
+export interface RivalArchetypeMeta {
+  id: RivalArchetype;
+  label: string;
+  description: string;
+}
+
+export const RIVAL_ARCHETYPE_META: Record<RivalArchetype, RivalArchetypeMeta> = {
+  gps_shortest: {
+    id: 'gps_shortest',
+    label: 'GPS 最短路',
+    description: '仅按几何最短路导航，忽略拥堵与红灯'
+  },
+  static_speed: {
+    id: 'static_speed',
+    label: '限速绕堵型',
+    description: '按道路静态限速规划，主动避开拥堵与施工'
+  },
+  signal_avg: {
+    id: 'signal_avg',
+    label: '灯时均摊型',
+    description: '综合静态限速与红灯平均等待时间规划'
+  },
+  adaptive_cautious: {
+    id: 'adaptive_cautious',
+    label: '潮汐保守型',
+    description: '综合限速、红灯均摊与潮汐拥堵风险谨慎选路'
+  }
+};
+
+export function getRivalArchetype(level: LevelSpec): RivalArchetype {
+  return level.rivalArchetype ?? 'gps_shortest';
+}
+
+export function getRivalArchetypeMeta(levelOrArchetype: LevelSpec | RivalArchetype): RivalArchetypeMeta {
+  const archetype = typeof levelOrArchetype === 'string' ? levelOrArchetype : getRivalArchetype(levelOrArchetype);
+  return RIVAL_ARCHETYPE_META[archetype];
+}
 
 function findEdgeBetween(level: LevelSpec, fromId: string, toId: string): RoadEdge | undefined {
   for (const edge of level.edges) {
@@ -119,8 +165,100 @@ export function findShortestDistancePath(level: LevelSpec): string[] {
   return path[0] === level.originId ? path : [];
 }
 
+function findWeightedPath(
+  level: LevelSpec,
+  edgeWeight: (fromNode: RoadNode, toNode: RoadNode, edge: RoadEdge) => number
+): string[] {
+  const nodes = getNodeMap(level);
+  const dist = new Map<string, number>();
+  const prev = new Map<string, string>();
+  const unvisited = new Set(level.nodes.map((n) => n.id));
+  dist.set(level.originId, 0);
+
+  while (unvisited.size > 0) {
+    let bestId: string | null = null;
+    let bestDist = Infinity;
+    for (const id of unvisited) {
+      const d = dist.get(id) ?? Infinity;
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = id;
+      }
+    }
+    if (!bestId || bestDist === Infinity) break;
+    unvisited.delete(bestId);
+    if (bestId === level.destinationId) break;
+
+    const a = nodes.get(bestId)!;
+    for (const { edge, toNodeId } of getOutgoingEdges(level, bestId)) {
+      if (!unvisited.has(toNodeId)) continue;
+      const b = nodes.get(toNodeId);
+      if (!b) continue;
+      const alt = bestDist + edgeWeight(a, b, edge);
+      if (alt < (dist.get(toNodeId) ?? Infinity)) {
+        dist.set(toNodeId, alt);
+        prev.set(toNodeId, bestId);
+      }
+    }
+  }
+
+  if (!prev.has(level.destinationId) && level.originId !== level.destinationId) {
+    return [];
+  }
+  const path: string[] = [];
+  let cur: string | undefined = level.destinationId;
+  while (cur) {
+    path.unshift(cur);
+    if (cur === level.originId) break;
+    cur = prev.get(cur);
+  }
+  return path[0] === level.originId ? path : [];
+}
+
+function staticSpeedTravelSec(a: RoadNode, b: RoadNode, edge: RoadEdge): number {
+  const staticSpeed = edge.speedLimit ?? CONDITION_SPECS[edge.condition].defaultSpeedMps;
+  return edgeLengthMeters(a, b) / Math.max(staticSpeed, 0.1);
+}
+
+function expectedSignalWaitSec(toNode: RoadNode): number {
+  const signal = toNode.signal;
+  if (!signal) return 0;
+  const cycleSec = signal.greenSec + signal.redSec;
+  if (cycleSec <= 0) return 0;
+  const redRatio = signal.redSec / cycleSec;
+  return (signal.redSec * signal.redSec) / (2 * cycleSec) + VEHICLE_PHYSICS.stopLaunchDelaySec * redRatio;
+}
+
+function dynamicJamPenaltySec(a: RoadNode, b: RoadNode, edge: RoadEdge, baseTravelSec: number): number {
+  const jam = edge.dynamicJam;
+  if (!jam || jam.periodSec <= 0) return 0;
+  const jamDuty = Math.min(1, Math.max(0, jam.jamDurationSec / jam.periodSec));
+  const congestedTravelSec = edgeLengthMeters(a, b) / CONDITION_SPECS.congested.defaultSpeedMps;
+  const extraJamSec = Math.max(0, congestedTravelSec - baseTravelSec);
+  return Math.min(extraJamSec, extraJamSec * jamDuty * 1.25);
+}
+
+export function findRivalPath(level: LevelSpec, archetype: RivalArchetype = getRivalArchetype(level)): string[] {
+  switch (archetype) {
+    case 'gps_shortest':
+      return findShortestDistancePath(level);
+    case 'static_speed':
+      return findWeightedPath(level, (a, b, edge) => staticSpeedTravelSec(a, b, edge));
+    case 'signal_avg':
+      return findWeightedPath(
+        level,
+        (a, b, edge) => staticSpeedTravelSec(a, b, edge) + expectedSignalWaitSec(b)
+      );
+    case 'adaptive_cautious':
+      return findWeightedPath(level, (a, b, edge) => {
+        const baseSec = staticSpeedTravelSec(a, b, edge);
+        return baseSec + expectedSignalWaitSec(b) + dynamicJamPenaltySec(a, b, edge, baseSec);
+      });
+  }
+}
+
 export function computeAutonomousRivalRun(level: LevelSpec): RouteSimulationResult {
-  const path = findShortestDistancePath(level);
+  const path = findRivalPath(level, getRivalArchetype(level));
   return simulatePath(level, path, {
     speedFactor: VEHICLE_PHYSICS.autoCabSpeedFactor,
     smartCoast: false,

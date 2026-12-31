@@ -10,8 +10,8 @@ import {
   isEdgeDynamicallyJammed,
   stepSegmentPhysics
 } from '../sim/physics';
-import { computeAutonomousRivalRun, evaluateLevelBalance } from '../sim/solver';
-import type { LevelBalanceReport, LevelSpec, RoadEdge, RoadNode, RouteSimulationResult } from '../sim/types';
+import { computeAutonomousRivalRun, evaluateLevelBalance, getRivalArchetype, getRivalArchetypeMeta } from '../sim/solver';
+import type { LevelBalanceReport, LevelSpec, RivalArchetype, RoadEdge, RoadNode, RouteSimulationResult } from '../sim/types';
 import { GameAudio } from './audio';
 import { AtmosphereFx } from './fx';
 
@@ -32,6 +32,7 @@ export interface LiveTelemetry {
 
 export interface FinishSummary {
   levelId: string;
+  rivalArchetype: RivalArchetype;
   won: boolean;
   playerTimeSec: number;
   autoTimeSec: number;
@@ -270,6 +271,7 @@ export class GreenWaveGame {
   public getSnapshot(): Record<string, unknown> {
     return {
       levelId: this.level.id,
+      rivalArchetype: getRivalArchetype(this.level),
       elapsedSec: Number(this.elapsedSec.toFixed(2)),
       speedMps: Number(this.speedMps.toFixed(2)),
       currentNodeId: this.currentNodeId,
@@ -323,7 +325,8 @@ export class GreenWaveGame {
       }
     }
 
-    return `关卡：${this.level.title}；${locationText}；车速：${speedKmh} km/h；进度：${progressPct}%；${nextPart}。`;
+    const rivalMeta = getRivalArchetypeMeta(this.level);
+    return `关卡：${this.level.title}；无人车策略：${rivalMeta.label}；${locationText}；车速：${speedKmh} km/h；进度：${progressPct}%；${nextPart}。`;
   }
 
   private startSegment(fromId: string, toId: string, edge: RoadEdge): void {
@@ -658,6 +661,7 @@ export class GreenWaveGame {
         this.audio.playFinish(this.won);
         this.onFinish({
           levelId: this.level.id,
+          rivalArchetype: getRivalArchetype(this.level),
           won: this.won,
           playerTimeSec: Number(this.elapsedSec.toFixed(2)),
           autoTimeSec: this.rivalRun.totalTimeSec,
