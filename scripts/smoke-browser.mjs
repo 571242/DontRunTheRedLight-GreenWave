@@ -167,7 +167,8 @@ async function main() {
       throw new Error(`#btn-mute aria-pressed did not toggle properly: ${muteAfterFirstClick} -> ${muteAfterSecondClick}`);
     }
 
-    // Verify coasting live announcement via Space keydown/keyup
+    // Verify coasting live announcement via Space keydown/keyup when canvas is focused
+    await page.focus('#game-canvas');
     await page.keyboard.down('Space');
     const liveOnCoast = await page.textContent('#game-status-live');
     await page.keyboard.up('Space');
@@ -372,11 +373,13 @@ async function main() {
         throw new Error(`Finish accessibility state invalid on ${lvl.id}: ${JSON.stringify(finishA11y)}`);
       }
 
-      // Close result dialog if open before reset/next level
-      await page.evaluate(() => {
-        const dlg = document.querySelector('dialog');
-        if (dlg && dlg.open) dlg.close();
-      });
+      // Close result dialog between levels, leaving the final race's modal open for modal shortcut verification
+      if (lvl.id !== levels[levels.length - 1].id) {
+        await page.evaluate(() => {
+          const dlg = document.querySelector('dialog');
+          if (dlg && dlg.open) dlg.close();
+        });
+      }
 
       if (errors.length > 0) {
         throw new Error(`Browser smoke errors on ${lvl.id}:\n${errors.join('\n')}`);
@@ -401,6 +404,168 @@ async function main() {
       throw new Error('Expected at least one green-wave or red-stop live status announcement across levels');
     }
 
+    // Keyboard scoping, deterministic branch selection, and :focus-visible checks
+    // 1) Modal dialog is open after the final race finished above
+    const modalOpen = await page.evaluate(() => Boolean(document.querySelector('dialog')?.open));
+    if (!modalOpen) {
+      throw new Error('Expected result dialog to be open after finishing race');
+    }
+    await page.keyboard.press('KeyR');
+    const snapAfterModalR = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot());
+    if (!snapAfterModalR.finished) {
+      throw new Error('Pressing R while result modal is open should not reset the finished run');
+    }
+    const retryBtnFocused = await page.evaluate(() => {
+      const btn = document.querySelector('dialog button[value="retry"]');
+      if (btn instanceof HTMLElement) btn.focus();
+      return document.activeElement === btn;
+    });
+    if (!retryBtnFocused) {
+      throw new Error('Could not focus modal retry button');
+    }
+    await page.keyboard.press('Space');
+    await page
+      .waitForFunction(
+        () => !document.querySelector('dialog')?.open && !window.__GREENWAVE_LAB__.getSnapshot().finished,
+        { timeout: 2000 }
+      )
+      .catch(() => {});
+    const afterModalSpace = await page.evaluate(() => ({
+      modalOpen: Boolean(document.querySelector('dialog')?.open),
+      activeId: document.activeElement?.id ?? null,
+      snap: window.__GREENWAVE_LAB__.getSnapshot()
+    }));
+    if (afterModalSpace.modalOpen) {
+      throw new Error('Pressing Space on focused modal retry button did not close result dialog');
+    }
+    if (afterModalSpace.snap.finished) {
+      throw new Error('Pressing Space on focused modal retry button did not reset the run');
+    }
+    if (afterModalSpace.activeId !== 'game-canvas') {
+      throw new Error(`Expected focus to return to #game-canvas after closing modal, got ${afterModalSpace.activeId}`);
+    }
+
+    // 2) Header button (#btn-mute): :focus-visible outline, native Space activation, and R isolation
+    await page.evaluate((id) => {
+      window.__GREENWAVE_LAB__.loadLevel(id);
+      window.__GREENWAVE_LAB__.autoDriveOptimal();
+      window.__GREENWAVE_LAB__.advanceSimulation(3);
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    }, levels[0].id);
+
+    let focusedId = null;
+    for (let i = 0; i < 8; i++) {
+      await page.keyboard.press('Tab');
+      focusedId = await page.evaluate(() => document.activeElement?.id ?? null);
+      if (focusedId === 'btn-mute') break;
+    }
+    if (focusedId !== 'btn-mute') {
+      throw new Error(`Expected Tab navigation to reach #btn-mute, ended at ${focusedId}`);
+    }
+
+    const muteFocusStyle = await page.evaluate(() => {
+      const el = document.getElementById('btn-mute');
+      if (!el) return null;
+      const cs = getComputedStyle(el);
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: parseFloat(cs.outlineWidth),
+        outlineColor: cs.outlineColor
+      };
+    });
+    if (
+      !muteFocusStyle ||
+      !muteFocusStyle.focusVisible ||
+      muteFocusStyle.outlineStyle === 'none' ||
+      muteFocusStyle.outlineWidth < 2
+    ) {
+      throw new Error(`Expected visible :focus-visible outline on #btn-mute, got ${JSON.stringify(muteFocusStyle)}`);
+    }
+
+    const muteTextBefore = await page.locator('#btn-mute').textContent();
+    await page.keyboard.press('Space');
+    const muteTextAfter = await page.locator('#btn-mute').textContent();
+    if (muteTextBefore === muteTextAfter) {
+      throw new Error(`Expected Space on focused #btn-mute to toggle mute label, stayed "${muteTextBefore}"`);
+    }
+    await page.keyboard.press('Space');
+
+    const elapsedBeforeMuteR = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot().elapsedSec);
+    await page.keyboard.press('KeyR');
+    const elapsedAfterMuteR = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot().elapsedSec);
+    if (elapsedAfterMuteR < elapsedBeforeMuteR) {
+      throw new Error(
+        `Pressing R while #btn-mute has focus should not reset run (before=${elapsedBeforeMuteR}, after=${elapsedAfterMuteR})`
+      );
+    }
+
+    // 3) Canvas (#game-canvas): Tab focus, :focus-visible inset outline, Digit1, Space+blur, and KeyR
+    await page.keyboard.press('Tab');
+    const canvasFocusedId = await page.evaluate(() => document.activeElement?.id ?? null);
+    if (canvasFocusedId !== 'game-canvas') {
+      throw new Error(`Expected Tab from #btn-mute to focus #game-canvas, got ${canvasFocusedId}`);
+    }
+
+    const canvasFocusStyle = await page.evaluate(() => {
+      const el = document.getElementById('game-canvas');
+      if (!el) return null;
+      const cs = getComputedStyle(el);
+      return {
+        focusVisible: el.matches(':focus-visible'),
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: parseFloat(cs.outlineWidth),
+        outlineOffset: parseFloat(cs.outlineOffset)
+      };
+    });
+    if (
+      !canvasFocusStyle ||
+      !canvasFocusStyle.focusVisible ||
+      canvasFocusStyle.outlineStyle === 'none' ||
+      canvasFocusStyle.outlineWidth < 3 ||
+      canvasFocusStyle.outlineOffset >= 0
+    ) {
+      throw new Error(
+        `Expected visible inset :focus-visible outline on #game-canvas, got ${JSON.stringify(canvasFocusStyle)}`
+      );
+    }
+
+    await page.evaluate((id) => window.__GREENWAVE_LAB__.loadLevel(id), levels[0].id);
+    await page.keyboard.press('Digit1');
+    const snapAfterDigit1 = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot());
+    if (!snapAfterDigit1.queuedNextNodeId && !snapAfterDigit1.targetNodeId) {
+      throw new Error(`Expected Digit1 on focused #game-canvas to select a branch, got ${JSON.stringify(snapAfterDigit1)}`);
+    }
+
+    await page.keyboard.down('Space');
+    const snapCoasting = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot());
+    if (!snapCoasting.coasting) {
+      throw new Error('Expected holding Space on focused #game-canvas to engage coasting');
+    }
+    await page.keyboard.press('Shift+Tab');
+    const afterBlurCoast = await page.evaluate(() => ({
+      activeId: document.activeElement?.id ?? null,
+      coasting: window.__GREENWAVE_LAB__.getSnapshot().coasting
+    }));
+    await page.keyboard.up('Space');
+    if (afterBlurCoast.activeId === 'game-canvas') {
+      throw new Error('Expected Shift+Tab to move focus off #game-canvas without a focus trap');
+    }
+    if (afterBlurCoast.coasting) {
+      throw new Error('Expected blurring #game-canvas to clear coasting state');
+    }
+
+    await page.keyboard.press('Tab');
+    await page.evaluate(() => window.__GREENWAVE_LAB__.advanceSimulation(3));
+    const elapsedBeforeCanvasR = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot().elapsedSec);
+    await page.keyboard.press('KeyR');
+    const elapsedAfterCanvasR = await page.evaluate(() => window.__GREENWAVE_LAB__.getSnapshot().elapsedSec);
+    if (elapsedAfterCanvasR >= elapsedBeforeCanvasR) {
+      throw new Error(
+        `Expected KeyR on focused #game-canvas to reset run (before=${elapsedBeforeCanvasR}, after=${elapsedAfterCanvasR})`
+      );
+    }
+
     // Verify reset returns progressbar aria-valuenow to 0
     await page.evaluate(() => window.__GREENWAVE_LAB__.reset());
     const afterResetNow = await page.getAttribute('#track-player', 'aria-valuenow');
@@ -411,7 +576,7 @@ async function main() {
     if (errors.length > 0) {
       throw new Error(`Browser smoke errors:\n${errors.join('\n')}`);
     }
-    console.log('ALL GREENWAVE FULL-RACE BROWSER SMOKE CHECKS PASSED!');
+    console.log('ALL GREENWAVE FULL-RACE + KEYBOARD/FOCUS BROWSER SMOKE CHECKS PASSED!');
   } finally {
     if (browser) await browser.close();
     server.kill();

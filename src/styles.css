@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0c101c;
   --panel: rgba(20, 27, 45, 0.9);
   --border: rgba(120, 160, 220, 0.22);
@@ -270,11 +271,31 @@ body {
   background: #6bf0ff;
 }
 
+.btn:focus-visible,
+.btn-primary:focus-visible,
+.level-select:focus-visible,
+button:focus-visible,
+select:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--bg);
+}
+
 .stage-wrap {
   position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
+}
+
+#game-canvas {
+  display: block;
+}
+
+#game-canvas:focus-visible {
+  outline: 3px solid var(--cyan);
+  outline-offset: -3px;
+  box-shadow: inset 0 0 0 6px var(--bg);
 }
 
 .race-bars {
