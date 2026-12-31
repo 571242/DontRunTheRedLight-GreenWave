@@ -40,9 +40,13 @@ jobs:
             ];
 
             // Hard referee, supply-chain, and CI boundaries
+            // Note: BRAND-NEW unit tests (status === 'added') under tests/*.test.ts are allowed so AI can add tests without stalling!
+            const CORE_REFEREE_FILES = new Set([
+              'tests/level-balance.test.ts'
+            ]);
+
             const PROTECTED_PATTERNS = [
               /^\.github\//,
-              /^tests\//,
               /^scripts\//,
               /^contracts\//,
               /^AGENTS\.md$/,
@@ -57,11 +61,24 @@ jobs:
               /^\.npmrc$/,
               /^\.env/,
               /^\.git(modules|attributes)$/,
-              /\.(test|spec)\.(ts|tsx|js|mjs|cjs)$/
+              /^src\/.*\.(test|spec)\.(ts|tsx|js|mjs|cjs)$/
             ];
 
-            function isSafePath(filePath) {
+            function isSafeFileChange(file) {
+              const filePath = file.filename;
               if (!filePath) return true;
+              if (file.previous_filename) {
+                if (file.previous_filename.startsWith('tests/') || PROTECTED_PATTERNS.some((re) => re.test(file.previous_filename))) {
+                  return false;
+                }
+              }
+              if (filePath.startsWith('tests/')) {
+                return (
+                  file.status === 'added' &&
+                  !CORE_REFEREE_FILES.has(filePath) &&
+                  /^tests\/[a-z0-9][a-z0-9_-]*\.test\.ts$/.test(filePath)
+                );
+              }
               if (PROTECTED_PATTERNS.some((re) => re.test(filePath))) return false;
               return ALLOWED_PATTERNS.some((re) => re.test(filePath));
             }
@@ -210,9 +227,8 @@ jobs:
 
               const riskyFiles = [];
               for (const f of files) {
-                if (!isSafePath(f.filename)) riskyFiles.push(f.filename);
-                if (f.previous_filename && !isSafePath(f.previous_filename)) {
-                  riskyFiles.push(`${f.previous_filename} (renamed -> ${f.filename})`);
+                if (!isSafeFileChange(f)) {
+                  riskyFiles.push(f.previous_filename ? `${f.previous_filename} (renamed -> ${f.filename})` : f.filename);
                 }
               }
 
