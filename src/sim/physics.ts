@@ -5,7 +5,8 @@ export interface ConditionVisualSpec {
   defaultSpeedMps: number;
   color: string;
   widthPx: number;
-  dashed?: boolean;
+  dashPattern: number[];
+  centerLine?: boolean;
 }
 
 export const CONDITION_SPECS: Record<RoadCondition, ConditionVisualSpec> = {
@@ -13,33 +14,37 @@ export const CONDITION_SPECS: Record<RoadCondition, ConditionVisualSpec> = {
     label: '高架绿波道',
     defaultSpeedMps: 22.0,
     color: '#38e8ff',
-    widthPx: 9
+    widthPx: 9,
+    dashPattern: [],
+    centerLine: true
   },
   normal: {
     label: '常规主干道',
     defaultSpeedMps: 16.0,
     color: '#7c8db5',
-    widthPx: 7
+    widthPx: 7,
+    dashPattern: []
   },
   narrow: {
     label: '老城窄巷',
     defaultSpeedMps: 10.5,
     color: '#e5b869',
     widthPx: 5,
-    dashed: true
+    dashPattern: [6, 5]
   },
   construction: {
     label: '道路施工',
     defaultSpeedMps: 7.2,
     color: '#ff8b3d',
     widthPx: 7,
-    dashed: true
+    dashPattern: [14, 8]
   },
   congested: {
     label: '重度拥堵',
     defaultSpeedMps: 5.2,
     color: '#ff4d6d',
-    widthPx: 8
+    widthPx: 8,
+    dashPattern: [3, 4]
   }
 };
 

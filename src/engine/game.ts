@@ -735,6 +735,9 @@ export class GreenWaveGame {
       this.fx.drawRadarSweep(ctx, px, py, rPx);
     }
 
+    // Track fogged edges to draw crisp dotted skeletons above the fog vignette
+    const foggedEdges: Array<{ ax: number; ay: number; bx: number; by: number; widthPx: number }> = [];
+
     // 4. Draw road edges (casings & condition strokes; speed badges drawn later above rain/glow)
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
@@ -756,17 +759,39 @@ export class GreenWaveGame {
       ctx.lineTo(bx, by);
       ctx.stroke();
 
-      // Road condition line (dimmed neutral skeleton outside fog-of-war)
-      ctx.strokeStyle = midVis ? spec.color : 'rgba(120, 140, 175, 0.25)';
-      ctx.lineWidth = spec.widthPx;
-      if (midVis && spec.dashed) {
-        ctx.setLineDash([10, 7]);
+      // Road condition line (high-contrast neutral skeleton outside fog-of-war)
+      if (midVis) {
+        ctx.strokeStyle = spec.color;
+        ctx.lineWidth = spec.widthPx;
+        ctx.lineCap = spec.dashPattern.length > 0 ? 'butt' : 'round';
+        ctx.setLineDash(spec.dashPattern);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (spec.centerLine) {
+          ctx.strokeStyle = '#e6fcff';
+          ctx.lineWidth = 2;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(bx, by);
+          ctx.stroke();
+        }
+      } else {
+        foggedEdges.push({ ax, ay, bx, by, widthPx: spec.widthPx });
+        ctx.strokeStyle = '#7284a8';
+        ctx.lineWidth = Math.max(3, spec.widthPx * 0.55);
+        ctx.lineCap = 'round';
+        ctx.setLineDash([2, 6]);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        ctx.setLineDash([]);
       }
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
-      ctx.stroke();
-      ctx.setLineDash([]);
       // One-way directional chevrons inside visibility
       if (midVis && edge.bidirectional === false) {
         const segLen = Math.hypot(bx - ax, by - ay);
@@ -864,14 +889,34 @@ export class GreenWaveGame {
       const isChoice = choiceIds.has(node.id);
       const isQueued = this.queuedNextNodeId === node.id;
 
-      // Pulsing target ring for selectable next intersections
+      // Pulsing target ring for selectable (dashed) vs queued (solid + cardinal ticks) intersections
       if (isChoice) {
         const pulse = 18 + Math.sin(this.animTimeSec * 7) * 3;
-        ctx.strokeStyle = isQueued ? '#ffe066' : 'rgba(56, 232, 255, 0.85)';
+        ctx.save();
+        ctx.strokeStyle = isQueued ? '#ffe066' : 'rgba(56, 232, 255, 0.9)';
         ctx.lineWidth = isQueued ? 3.5 : 2.2;
+        ctx.setLineDash(isQueued ? [] : [6, 4]);
         ctx.beginPath();
         ctx.arc(nx, ny, pulse, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (isQueued) {
+          ctx.lineWidth = 2.4;
+          ctx.lineCap = 'round';
+          const tickIn = pulse - 3;
+          const tickOut = pulse + 5;
+          for (let i = 0; i < 4; i++) {
+            const ang = (Math.PI / 2) * i;
+            const cos = Math.cos(ang);
+            const sin = Math.sin(ang);
+            ctx.beginPath();
+            ctx.moveTo(nx + cos * tickIn, ny + sin * tickIn);
+            ctx.lineTo(nx + cos * tickOut, ny + sin * tickOut);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
       }
 
       // Node core circle
@@ -882,6 +927,27 @@ export class GreenWaveGame {
       ctx.arc(nx, ny, isOrigin || isDest ? 10 : 7.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+
+      // Non-color signal glyph inside node core: center dot for green, horizontal stop bar for red
+      const sig = node.signal && vis ? getSignalState(node.signal, this.elapsedSec) : null;
+      if (sig) {
+        ctx.save();
+        if (sig.isGreen) {
+          ctx.fillStyle = '#9dffce';
+          ctx.beginPath();
+          ctx.arc(nx, ny, 2.7, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.strokeStyle = '#ff9db0';
+          ctx.lineWidth = 2.4;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(nx - 4.5, ny);
+          ctx.lineTo(nx + 4.5, ny);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
     }
 
     // 7. Draw Autonomous Rival Car (AutoCab AI)
@@ -964,6 +1030,28 @@ export class GreenWaveGame {
       ctx.fillStyle = fogGrad;
       ctx.fillRect(0, 0, w, h);
 
+      // Re-draw fogged road skeletons above the radial fog vignette (clipped outside the radar radius)
+      // so fog-of-war roads maintain >= 3:1 contrast without overlapping active visible roads.
+      if (foggedEdges.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, w, h);
+        ctx.arc(px, py, rPx, 0, Math.PI * 2, true);
+        ctx.clip('evenodd');
+        ctx.strokeStyle = '#7284a8';
+        ctx.lineCap = 'round';
+        ctx.setLineDash([2, 6]);
+        for (const fe of foggedEdges) {
+          ctx.lineWidth = Math.max(3, fe.widthPx * 0.55);
+          ctx.beginPath();
+          ctx.moveTo(fe.ax, fe.ay);
+          ctx.lineTo(fe.bx, fe.by);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
       ctx.strokeStyle = 'rgba(56, 232, 255, 0.35)';
       ctx.lineWidth = 1.5;
       ctx.setLineDash([6, 6]);
@@ -1036,22 +1124,49 @@ export class GreenWaveGame {
       const isOrigin = node.id === this.level.originId;
       const isDest = node.id === this.level.destinationId;
 
-      // Signal countdown arc & numeric countdown seconds
+      // Signal countdown arc (solid green vs dashed red) and labeled pill backdrop
       if (node.signal && vis) {
         const sig = getSignalState(node.signal, this.elapsedSec);
         const totalPhase = sig.isGreen ? node.signal.greenSec : node.signal.redSec;
         const frac = Math.max(0, Math.min(1, sig.phaseRemainingSec / totalPhase));
+        ctx.save();
         ctx.strokeStyle = sig.isGreen ? '#32f59a' : '#ff4d6d';
         ctx.lineWidth = 4;
+        ctx.setLineDash(sig.isGreen ? [] : [4, 3]);
         ctx.beginPath();
         ctx.arc(nx, ny, 14, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
         ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Compact dark pill with explicit 绿/红 text prefix + countdown
+        const label = `${sig.isGreen ? '绿' : '红'} ${Math.ceil(sig.phaseRemainingSec)}s`;
+        ctx.font = '700 10px ui-monospace, Consolas, "PingFang SC", sans-serif';
+        const pillW = Math.max(38, Math.ceil(ctx.measureText(label).width) + 10);
+        const pillH = 15;
+        const pillX = nx - pillW * 0.5;
+        const pillY = ny - 33;
+        const pillR = pillH * 0.5;
+
+        ctx.fillStyle = 'rgba(10, 14, 24, 0.92)';
+        ctx.strokeStyle = sig.isGreen ? 'rgba(50, 245, 154, 0.7)' : 'rgba(255, 77, 109, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pillX + pillR, pillY);
+        ctx.lineTo(pillX + pillW - pillR, pillY);
+        ctx.arcTo(pillX + pillW, pillY, pillX + pillW, pillY + pillR, pillR);
+        ctx.arcTo(pillX + pillW, pillY + pillH, pillX + pillW - pillR, pillY + pillH, pillR);
+        ctx.lineTo(pillX + pillR, pillY + pillH);
+        ctx.arcTo(pillX, pillY + pillH, pillX, pillY + pillR, pillR);
+        ctx.arcTo(pillX, pillY, pillX + pillR, pillY, pillR);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
 
         ctx.fillStyle = sig.isGreen ? '#9dffce' : '#ff9db0';
-        ctx.font = '700 10px ui-monospace, Consolas, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(`${Math.ceil(sig.phaseRemainingSec)}s`, nx, ny - 23);
+        ctx.fillText(label, nx, pillY + pillH * 0.5 + 0.5);
+        ctx.restore();
       }
 
       if (node.label && (vis || isOrigin || isDest)) {
