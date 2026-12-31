@@ -1,6 +1,6 @@
 import './styles.css';
 import { CareerStore, type LevelCareerRecord } from './engine/career';
-import { GreenWaveGame, type FinishSummary, type GameStatusEvent, type LiveTelemetry } from './engine/game';
+import { GreenWaveGame, type CameraMode, type FinishSummary, type GameStatusEvent, type LiveTelemetry } from './engine/game';
 import { renderRouteMinimap } from './engine/minimap';
 import { findLevelById, getAllLevels } from './levels/registry';
 import { CONDITION_SPECS } from './sim/physics';
@@ -21,6 +21,8 @@ declare global {
       reset: () => void;
       autoDriveOptimal: () => void;
       advanceSimulation: (seconds: number) => void;
+      toggleCameraMode: () => CameraMode;
+      setCameraMode: (mode: CameraMode) => void;
       getSnapshot: () => Record<string, unknown>;
       getBalanceReport: () => unknown;
     };
@@ -59,6 +61,7 @@ app.innerHTML = `
         </select>
         <button class="btn btn-sm" id="btn-restart" type="button">重开 (R)</button>
         <button class="btn btn-sm" id="btn-demo" type="button">AI最优线示范</button>
+        <button class="btn btn-sm btn-camera" id="btn-camera" type="button" aria-pressed="false" title="切换跟随视角与全图总览 (C)">视角：总览 (C)</button>
         <button class="btn btn-sm" id="btn-mute" type="button" aria-pressed="false">音效：开</button>
       </div>
       <div class="telemetry-strip" id="telemetry-strip" data-combo-tier="0">
@@ -107,7 +110,7 @@ app.innerHTML = `
 
     <footer class="bottom-bar">
       <span id="level-tip">${activeLevel.tips}</span>
-      <span>操作：聚焦地图后可用 WASD/方向键/数字键 1-9 选路 · 点击高亮路口 · 按住 [Space] 轻滑控速卡绿波 · [R] 重开</span>
+      <span>操作：聚焦地图后可用 WASD/方向键/数字键 1-9 选路 · 点击高亮路口 · 按住 [Space] 轻滑控速卡绿波 · [C] 切换视角 · [R] 重开</span>
     </footer>
   </div>
 `;
@@ -163,6 +166,7 @@ const levelVisTag = document.getElementById('level-vis-tag')!;
 const levelCareerTag = document.getElementById('level-career-tag')!;
 const levelRivalBadge = document.getElementById('level-rival-badge')!;
 const levelTip = document.getElementById('level-tip')!;
+const btnCamera = document.getElementById('btn-camera') as HTMLButtonElement;
 
 const SUMMARY_THROTTLE_MS = 2000;
 const COAST_COOLDOWN_MS = 800;
@@ -245,6 +249,12 @@ function refreshLevelSelectOptions(): void {
   }
 }
 
+function syncCameraButton(mode: CameraMode): void {
+  const isFollow = mode === 'follow';
+  btnCamera.textContent = isFollow ? '视角：跟随 (C)' : '视角：总览 (C)';
+  btnCamera.setAttribute('aria-pressed', String(isFollow));
+}
+
 function updateLevelMetaUI(announce = false): void {
   levelHeadline.textContent = activeLevel.title;
   levelVisTag.textContent =
@@ -276,6 +286,9 @@ function updateLevelMetaUI(announce = false): void {
   mStorm.textContent =
     stormTier === 'heavy' ? '暴雨雷达' : stormTier === 'radar' ? '雨雾雷达' : stormTier === 'moderate' ? '夜雨' : '细雨';
 
+  if (game) {
+    syncCameraButton(game.getCameraMode());
+  }
   syncCanvasSummary(true, 0);
   if (announce) {
     announceStatus(`已切换关卡：${activeLevel.title}`);
@@ -344,6 +357,11 @@ game = new GreenWaveGame(canvas, activeLevel, {
     }
     if (event.type === 'coast_end') {
       announceStatus('恢复正常巡航', { throttleKey: 'coast', cooldownMs: COAST_COOLDOWN_MS });
+      return;
+    }
+    if (event.type === 'camera_mode') {
+      syncCameraButton(event.mode);
+      announceStatus(event.mode === 'follow' ? '已切换为跟随视角' : '已切换为全图总览视角');
     }
   },
   onFinish(summary: FinishSummary) {
@@ -434,6 +452,10 @@ document.getElementById('btn-demo')!.addEventListener('click', () => {
   if (resultDialog.open) resultDialog.close();
   game!.autoDriveOptimal();
 });
+btnCamera.addEventListener('click', () => {
+  const next = game!.toggleCameraMode();
+  syncCameraButton(next);
+});
 const btnMute = document.getElementById('btn-mute')!;
 btnMute.addEventListener('click', () => {
   const next = !game!.getAudio().isMuted();
@@ -469,6 +491,15 @@ window.__GREENWAVE_LAB__ = {
   },
   autoDriveOptimal: () => game!.autoDriveOptimal(),
   advanceSimulation: (seconds: number) => game!.advanceSimulation(seconds),
+  toggleCameraMode: () => {
+    const next = game!.toggleCameraMode();
+    syncCameraButton(next);
+    return next;
+  },
+  setCameraMode: (mode: CameraMode) => {
+    game!.setCameraMode(mode, true);
+    syncCameraButton(game!.getCameraMode());
+  },
   getSnapshot: () => game!.getSnapshot(),
   getBalanceReport: () => game!.getBalanceReport()
 };
