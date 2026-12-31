@@ -8,6 +8,7 @@ const level02: LevelSpec = {
   difficulty: 2,
   visibilityRadiusM: null,
   predictHorizonSec: 8,
+  rivalArchetype: 'gps_shortest',
   originId: 'start',
   destinationId: 'dest',
   nodes: [

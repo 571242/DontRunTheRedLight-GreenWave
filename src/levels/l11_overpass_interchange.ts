@@ -1,9 +1,9 @@
 import type { LevelSpec } from '../sim/types';
 
-const level09: LevelSpec = {
-  id: 'l09_overpass_interchange',
-  levelNumber: 9,
-  title: 'Lv.9 立体立交枢纽 · 十一连环高架',
+const level11: LevelSpec = {
+  id: 'l11_overpass_interchange',
+  levelNumber: 11,
+  title: 'Lv.11 立体立交枢纽 · 十一连环高架',
   subtitle: '20 节点多层都市立交！底层直道看似最短却深陷长红灯与施工带，唯有切入北侧 12 节点高架匝道吃满绿波方能甩开无人车。',
   difficulty: 4,
   visibilityRadiusM: 160,
@@ -95,4 +95,4 @@ const level09: LevelSpec = {
   designNotes: '20 节点大型立体立交关：以 12 节点单向高架绿波匝道对抗底层长红灯直道与南侧周期潮汐辅道，验证长路径时间依赖 A* 求解与多层路网调度体验。'
 };
 
-export default level09;
+export default level11;

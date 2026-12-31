@@ -1,9 +1,9 @@
 import type { LevelSpec } from '../sim/types';
 
-const level10: LevelSpec = {
-  id: 'l10_harbor_tunnel_grid',
-  levelNumber: 10,
-  title: 'Lv.10 跨海隧道网格 · 潮汐暗流',
+const level12: LevelSpec = {
+  id: 'l12_harbor_tunnel_grid',
+  levelNumber: 12,
+  title: 'Lv.12 跨海隧道网格 · 潮汐暗流',
   subtitle: '21 节点极限 135m 盲雾港区！跨海大桥深陷长红收费口，北隧道暗藏潮汐波峰，唯有下潜南侧海底隧道连穿 12 节点绿波暗流方能破局。',
   difficulty: 5,
   visibilityRadiusM: 135,
@@ -98,4 +98,4 @@ const level10: LevelSpec = {
   designNotes: '21 节点跨海隧道网格终局关：结合 135m 近光盲雾、16s 周期潮汐隧道、中港联络岛与 12 节点南侧海底绿波走廊，全面考验长距离盲探与绿波保持。'
 };
 
-export default level10;
+export default level12;

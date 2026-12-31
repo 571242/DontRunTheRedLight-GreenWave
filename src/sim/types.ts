@@ -1,5 +1,7 @@
 export type RoadCondition = 'express' | 'normal' | 'narrow' | 'construction' | 'congested';
 
+export type RivalArchetype = 'gps_shortest' | 'static_speed' | 'signal_avg' | 'adaptive_cautious';
+
 export interface TrafficSignal {
   greenSec: number;
   redSec: number;
@@ -41,6 +43,8 @@ export interface LevelSpec {
   visibilityRadiusM: number | null;
   /** How many seconds ahead traffic/signal forecast is shown inside visibility */
   predictHorizonSec: number;
+  /** AutoCab rival routing archetype; defaults to 'gps_shortest' when omitted */
+  rivalArchetype?: RivalArchetype;
   originId: string;
   destinationId: string;
   nodes: RoadNode[];
