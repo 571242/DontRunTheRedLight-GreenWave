@@ -261,6 +261,17 @@ body {
   outline-offset: 1px;
 }
 
+.btn-camera[aria-pressed='true'] {
+  background: #142a40;
+  border-color: var(--cyan);
+  color: #e6fcff;
+}
+
+.btn-camera[aria-pressed='true']:hover {
+  background: #1b3956;
+  border-color: #7ef2ff;
+}
+
 .btn-primary {
   background: var(--cyan);
   color: #09111f;

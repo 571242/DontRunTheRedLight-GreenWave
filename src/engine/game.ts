@@ -46,11 +46,14 @@ export interface FinishSummary {
   isDemoRun: boolean;
 }
 
+export type CameraMode = 'follow' | 'overview';
+
 export type GameStatusEvent =
   | { type: 'red_stop'; nodeId: string; nodeLabel: string; redStops: number }
   | { type: 'green_wave'; nodeId: string; nodeLabel: string; greenCombo: number }
   | { type: 'coast_start' }
   | { type: 'coast_end' }
+  | { type: 'camera_mode'; mode: CameraMode }
   | { type: 'junction'; nodeId: string; nodeLabel: string }
   | { type: 'reset' };
 
@@ -104,10 +107,21 @@ export class GreenWaveGame {
   private playerY = 0;
   private playerAngle = 0;
 
-  // Coordinate transform (world meters -> canvas CSS px)
+  // Coordinate transform (world meters -> canvas CSS px) & follow-camera state
+  private mapMinX = 0;
+  private mapMaxX = 100;
+  private mapMinY = 0;
+  private mapMaxY = 100;
   private scale = 1;
   private offsetX = 0;
   private offsetY = 0;
+  private followScale = 1;
+  private cameraMode: CameraMode = 'overview';
+  private cameraBlend = 0;
+  private followCenterX = 0;
+  private followCenterY = 0;
+  private lookAheadX = 0;
+  private lookAheadY = 0;
   private effScale = 1;
   private effOffsetX = 0;
   private effOffsetY = 0;
@@ -137,12 +151,36 @@ export class GreenWaveGame {
     this.balance = evaluateLevelBalance(level);
     this.fx.configureLevel(level);
     this.audio.configureLevel(level.difficulty, level.visibilityRadiusM !== null);
+    this.cameraMode = this.defaultCameraModeForLevel(level);
+    this.cameraBlend = this.cameraMode === 'follow' ? 1 : 0;
 
     this.reset();
     this.bindEvents();
     this.handleResize();
     this.lastTs = performance.now();
     this.loop(this.lastTs);
+  }
+
+  private defaultCameraModeForLevel(level: LevelSpec): CameraMode {
+    return level.visibilityRadiusM !== null || level.nodes.length > 12 ? 'follow' : 'overview';
+  }
+
+  public getCameraMode(): CameraMode {
+    return this.cameraMode;
+  }
+
+  public setCameraMode(mode: CameraMode, announce = true): void {
+    if (this.cameraMode === mode) return;
+    this.cameraMode = mode;
+    if (announce) {
+      this.onStatusEvent?.({ type: 'camera_mode', mode });
+    }
+  }
+
+  public toggleCameraMode(): CameraMode {
+    const next: CameraMode = this.cameraMode === 'follow' ? 'overview' : 'follow';
+    this.setCameraMode(next, true);
+    return next;
   }
 
   public getAudio(): GameAudio {
@@ -160,8 +198,11 @@ export class GreenWaveGame {
     this.balance = evaluateLevelBalance(level);
     this.fx.configureLevel(level);
     this.audio.configureLevel(level.difficulty, level.visibilityRadiusM !== null);
+    this.cameraMode = this.defaultCameraModeForLevel(level);
+    this.cameraBlend = this.cameraMode === 'follow' ? 1 : 0;
     this.reset();
     this.computeTransform();
+    this.snapFollowCameraToPlayer();
   }
 
   public reset(): void {
@@ -192,6 +233,8 @@ export class GreenWaveGame {
     this.playerX = origin.x;
     this.playerY = origin.y;
     this.playerAngle = 0;
+    this.lookAheadX = 0;
+    this.lookAheadY = 0;
     this.popups = [];
     this.fx.reset();
     this.audio.reset();
@@ -201,6 +244,7 @@ export class GreenWaveGame {
     if (outs.length === 1) {
       this.chooseNextNode(outs[0].toNodeId);
     }
+    this.snapFollowCameraToPlayer();
     this.onStatusEvent?.({ type: 'reset' });
     this.emitTelemetry();
   }
@@ -262,6 +306,7 @@ export class GreenWaveGame {
     const steps = Math.max(1, Math.ceil(totalSec / stepSec));
     for (let i = 0; i < steps && !this.finished; i++) {
       this.updatePhysics(stepSec);
+      this.updateCamera(stepSec);
     }
     this.render();
     this.emitTelemetry();
@@ -276,6 +321,8 @@ export class GreenWaveGame {
       targetNodeId: this.targetNodeId,
       queuedNextNodeId: this.queuedNextNodeId,
       coasting: this.coastHeld,
+      cameraMode: this.cameraMode,
+      cameraBlend: Number(this.cameraBlend.toFixed(3)),
       finished: this.finished,
       won: this.won,
       redStops: this.redStops,
@@ -365,6 +412,7 @@ export class GreenWaveGame {
     this.canvas.style.height = `${h}px`;
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.computeTransform();
+    this.snapFollowCameraToPlayer();
   };
 
   private computeTransform(): void {
@@ -380,6 +428,11 @@ export class GreenWaveGame {
       minY = Math.min(minY, n.y);
       maxY = Math.max(maxY, n.y);
     }
+    this.mapMinX = minX;
+    this.mapMaxX = maxX;
+    this.mapMinY = minY;
+    this.mapMaxY = maxY;
+
     const padX = 76;
     const padY = 86;
     const spanX = Math.max(maxX - minX, 100);
@@ -387,22 +440,92 @@ export class GreenWaveGame {
     this.scale = Math.min((w - padX * 2) / spanX, (h - padY * 2) / spanY);
     this.offsetX = (w - spanX * this.scale) * 0.5 - minX * this.scale;
     this.offsetY = (h - spanY * this.scale) * 0.5 - minY * this.scale;
+
+    // Compute follow-camera zoom so the radar circle fills a comfortable share of the viewport
+    const usableViewport = Math.min(Math.max(280, w - 100), Math.max(260, h - 80));
+    if (this.level.visibilityRadiusM !== null) {
+      const radarScale = (usableViewport * 0.74) / Math.max(this.level.visibilityRadiusM * 2, 80);
+      const minFollow = this.scale * 1.38;
+      const maxFollow = Math.max(this.scale * 2.6, 2.35);
+      this.followScale = Math.max(minFollow, Math.min(maxFollow, radarScale));
+    } else {
+      const targetScale = this.scale * (this.level.nodes.length > 12 ? 1.65 : 1.45);
+      this.followScale = Math.max(this.scale * 1.3, Math.min(Math.max(this.scale * 2.3, 1.9), targetScale));
+    }
+
+    this.syncEffectiveTransform();
+  }
+
+  private clampFollowCenter(cx: number, cy: number): [number, number] {
+    const w = this.canvas.clientWidth || 960;
+    const h = this.canvas.clientHeight || 540;
+    const s = Math.max(this.followScale, 0.001);
+    const halfW = (w * 0.5) / s;
+    const halfH = (h * 0.5) / s;
+    const padX = Math.max(55, 76 / s);
+    const padTop = Math.max(70, 108 / s);
+    const padBottom = Math.max(55, 80 / s);
+
+    const minCx = this.mapMinX - padX + halfW;
+    const maxCx = this.mapMaxX + padX - halfW;
+    const clampedX = minCx <= maxCx ? Math.max(minCx, Math.min(maxCx, cx)) : (this.mapMinX + this.mapMaxX) * 0.5;
+
+    const minCy = this.mapMinY - padTop + halfH;
+    const maxCy = this.mapMaxY + padBottom - halfH;
+    const clampedY = minCy <= maxCy ? Math.max(minCy, Math.min(maxCy, cy)) : (this.mapMinY + this.mapMaxY) * 0.5;
+
+    return [clampedX, clampedY];
+  }
+
+  private snapFollowCameraToPlayer(): void {
+    const [cx, cy] = this.clampFollowCenter(this.playerX + this.lookAheadX, this.playerY + this.lookAheadY);
+    this.followCenterX = cx;
+    this.followCenterY = cy;
+    this.syncEffectiveTransform();
+  }
+
+  private updateCamera(dt: number): void {
+    const targetBlend = this.cameraMode === 'follow' ? 1 : 0;
+    if (this.cameraBlend !== targetBlend) {
+      const blendAlpha = 1 - Math.exp(-8.0 * dt);
+      this.cameraBlend += (targetBlend - this.cameraBlend) * blendAlpha;
+      if (Math.abs(targetBlend - this.cameraBlend) < 0.002) {
+        this.cameraBlend = targetBlend;
+      }
+    }
+
+    const maxLookM = this.level.visibilityRadiusM !== null ? this.level.visibilityRadiusM * 0.35 : 65;
+    const lookDistM = this.speedMps > 0.5 ? Math.min(this.speedMps * 2.2, maxLookM) : 0;
+    const targetLookX = Math.cos(this.playerAngle) * lookDistM;
+    const targetLookY = Math.sin(this.playerAngle) * lookDistM;
+    const lookAlpha = 1 - Math.exp(-3.5 * dt);
+    this.lookAheadX += (targetLookX - this.lookAheadX) * lookAlpha;
+    this.lookAheadY += (targetLookY - this.lookAheadY) * lookAlpha;
+
+    const [clampedX, clampedY] = this.clampFollowCenter(this.playerX + this.lookAheadX, this.playerY + this.lookAheadY);
+    const centerAlpha = 1 - Math.exp(-6.5 * dt);
+    this.followCenterX += (clampedX - this.followCenterX) * centerAlpha;
+    this.followCenterY += (clampedY - this.followCenterY) * centerAlpha;
+
     this.syncEffectiveTransform();
   }
 
   private syncEffectiveTransform(): void {
+    const w = this.canvas.clientWidth || 960;
+    const h = this.canvas.clientHeight || 540;
+    const ovScale = Math.max(this.scale, 0.001);
+    const ovCenterX = (w * 0.5 - this.offsetX) / ovScale;
+    const ovCenterY = (h * 0.5 - this.offsetY) / ovScale;
+
+    const b = this.cameraBlend;
+    const baseScale = ovScale + (this.followScale - ovScale) * b;
+    const baseCenterX = ovCenterX + (this.followCenterX - ovCenterX) * b;
+    const baseCenterY = ovCenterY + (this.followCenterY - ovCenterY) * b;
+
     const zoom = this.fx.getCameraZoom();
-    if (zoom === 1) {
-      this.effScale = this.scale;
-      this.effOffsetX = this.offsetX;
-      this.effOffsetY = this.offsetY;
-      return;
-    }
-    const cx = (this.canvas.clientWidth || 960) * 0.5;
-    const cy = (this.canvas.clientHeight || 540) * 0.5;
-    this.effScale = this.scale * zoom;
-    this.effOffsetX = cx + (this.offsetX - cx) * zoom;
-    this.effOffsetY = cy + (this.offsetY - cy) * zoom;
+    this.effScale = baseScale * zoom;
+    this.effOffsetX = w * 0.5 - baseCenterX * this.effScale;
+    this.effOffsetY = h * 0.5 - baseCenterY * this.effScale;
   }
 
   private toScreen = (wx: number, wy: number): [number, number] => {
@@ -477,6 +600,11 @@ export class GreenWaveGame {
       e.preventDefault();
       this.autoQueue = [];
       this.reset();
+      return;
+    }
+    if (e.code === 'KeyC') {
+      e.preventDefault();
+      this.toggleCameraMode();
       return;
     }
 
@@ -846,27 +974,37 @@ export class GreenWaveGame {
 
     // 3. Rotating fog-of-war radar sweep beam (drawn beneath roads & signal badges for readability)
     const [px, py] = this.toScreen(this.playerX, this.playerY);
-    if (this.level.visibilityRadiusM !== null) {
-      const rPx = this.level.visibilityRadiusM * this.effScale;
-      this.fx.drawRadarSweep(ctx, px, py, rPx);
+    const fogRadiusPx = this.level.visibilityRadiusM !== null ? this.level.visibilityRadiusM * this.effScale : null;
+    if (fogRadiusPx !== null) {
+      this.fx.drawRadarSweep(ctx, px, py, fogRadiusPx);
     }
 
-    // Track fogged edges to draw crisp dotted skeletons above the fog vignette
-    const foggedEdges: Array<{ ax: number; ay: number; bx: number; by: number; widthPx: number }> = [];
-
-    // 4. Draw road edges (casings & condition strokes; speed badges drawn later above rain/glow)
+    // Collect screen-space edge geometry once for Pass 4 and Pass 8
+    const renderedEdges: Array<{
+      edge: RoadEdge;
+      a: RoadNode;
+      b: RoadNode;
+      ax: number;
+      ay: number;
+      bx: number;
+      by: number;
+      spec: (typeof CONDITION_SPECS)[keyof typeof CONDITION_SPECS];
+    }> = [];
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
       const b = this.nodeMap.get(edge.to);
       if (!a || !b) continue;
       const [ax, ay] = this.toScreen(a.x, a.y);
       const [bx, by] = this.toScreen(b.x, b.y);
-      const midVis = this.isVisible((a.x + b.x) * 0.5, (a.y + b.y) * 0.5) || this.isVisible(a.x, a.y) || this.isVisible(b.x, b.y);
       const cond = getEffectiveCondition(edge, this.elapsedSec);
       const spec = CONDITION_SPECS[cond];
+      renderedEdges.push({ edge, a, b, ax, ay, bx, by, spec });
+    }
 
-      // Dark road casing
+    const drawFullEdgeDetail = (item: (typeof renderedEdges)[number]) => {
+      const { edge, ax, ay, bx, by, spec } = item;
       ctx.save();
+      // Full road casing
       ctx.lineCap = 'round';
       ctx.strokeStyle = '#1b2438';
       ctx.lineWidth = spec.widthPx + 6;
@@ -875,41 +1013,29 @@ export class GreenWaveGame {
       ctx.lineTo(bx, by);
       ctx.stroke();
 
-      // Road condition line (high-contrast neutral skeleton outside fog-of-war)
-      if (midVis) {
-        ctx.strokeStyle = spec.color;
-        ctx.lineWidth = spec.widthPx;
-        ctx.lineCap = spec.dashPattern.length > 0 ? 'butt' : 'round';
-        ctx.setLineDash(spec.dashPattern);
-        ctx.beginPath();
-        ctx.moveTo(ax, ay);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-        ctx.setLineDash([]);
+      // Road condition stroke
+      ctx.strokeStyle = spec.color;
+      ctx.lineWidth = spec.widthPx;
+      ctx.lineCap = spec.dashPattern.length > 0 ? 'butt' : 'round';
+      ctx.setLineDash(spec.dashPattern);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-        if (spec.centerLine) {
-          ctx.strokeStyle = '#e6fcff';
-          ctx.lineWidth = 2;
-          ctx.lineCap = 'round';
-          ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          ctx.lineTo(bx, by);
-          ctx.stroke();
-        }
-      } else {
-        foggedEdges.push({ ax, ay, bx, by, widthPx: spec.widthPx });
-        ctx.strokeStyle = '#7284a8';
-        ctx.lineWidth = Math.max(3, spec.widthPx * 0.55);
+      if (spec.centerLine) {
+        ctx.strokeStyle = '#e6fcff';
+        ctx.lineWidth = 2;
         ctx.lineCap = 'round';
-        ctx.setLineDash([2, 6]);
         ctx.beginPath();
         ctx.moveTo(ax, ay);
         ctx.lineTo(bx, by);
         ctx.stroke();
-        ctx.setLineDash([]);
       }
-      // One-way directional chevrons inside visibility
-      if (midVis && edge.bidirectional === false) {
+
+      // One-way directional chevrons
+      if (edge.bidirectional === false) {
         const segLen = Math.hypot(bx - ax, by - ay);
         if (segLen >= 52) {
           const angle = Math.atan2(by - ay, bx - ax);
@@ -919,9 +1045,6 @@ export class GreenWaveGame {
           ctx.lineCap = 'round';
           ctx.lineJoin = 'round';
           for (const t of fracs) {
-            const wx = a.x + (b.x - a.x) * t;
-            const wy = a.y + (b.y - a.y) * t;
-            if (!this.isVisible(wx, wy)) continue;
             const cx = ax + (bx - ax) * t;
             const cy = ay + (by - ay) * t;
             ctx.save();
@@ -935,6 +1058,46 @@ export class GreenWaveGame {
             ctx.restore();
           }
         }
+      }
+      ctx.restore();
+    };
+
+    // 4. Draw road edges: strict circular radar clipping on fog levels, full render on clear levels
+    if (fogRadiusPx === null) {
+      for (const item of renderedEdges) {
+        drawFullEdgeDetail(item);
+      }
+    } else {
+      // 4a. Neutral uniform road casings + dotted skeletons outside radar (no road-type width/color leaks)
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#1b2438';
+      ctx.lineWidth = 13;
+      for (const item of renderedEdges) {
+        ctx.beginPath();
+        ctx.moveTo(item.ax, item.ay);
+        ctx.lineTo(item.bx, item.by);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = '#7284a8';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([2, 6]);
+      for (const item of renderedEdges) {
+        ctx.beginPath();
+        ctx.moveTo(item.ax, item.ay);
+        ctx.lineTo(item.bx, item.by);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // 4b. Full condition strokes, express centerlines & one-way chevrons strictly inside radar circle
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(px, py, fogRadiusPx, 0, Math.PI * 2);
+      ctx.clip();
+      for (const item of renderedEdges) {
+        drawFullEdgeDetail(item);
       }
       ctx.restore();
     }
@@ -997,63 +1160,12 @@ export class GreenWaveGame {
       }
     }
 
-    // 6. Draw node choice rings & core circles (signal countdowns, labels & ETA badges drawn in crisp pass above rain)
+    // 6. Draw node core circles & visible signal glyphs (choice rings & 1-9 badges drawn post-fog in Pass 10)
     for (const node of this.level.nodes) {
       const [nx, ny] = this.toScreen(node.x, node.y);
       const vis = this.isVisible(node.x, node.y);
       const isOrigin = node.id === this.level.originId;
       const isDest = node.id === this.level.destinationId;
-      const choiceNum = choiceIndexMap.get(node.id);
-      const isChoice = choiceNum !== undefined;
-      const isQueued = this.queuedNextNodeId === node.id;
-
-      // Pulsing target ring for selectable (dashed) vs queued (solid + cardinal ticks) intersections
-      if (isChoice) {
-        const pulse = 18 + Math.sin(this.animTimeSec * 7) * 3;
-        ctx.save();
-        ctx.strokeStyle = isQueued ? '#ffe066' : 'rgba(56, 232, 255, 0.9)';
-        ctx.lineWidth = isQueued ? 3.5 : 2.2;
-        ctx.setLineDash(isQueued ? [] : [6, 4]);
-        ctx.beginPath();
-        ctx.arc(nx, ny, pulse, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        if (isQueued) {
-          ctx.lineWidth = 2.4;
-          ctx.lineCap = 'round';
-          const tickIn = pulse - 3;
-          const tickOut = pulse + 5;
-          for (let i = 0; i < 4; i++) {
-            const ang = (Math.PI / 2) * i;
-            const cos = Math.cos(ang);
-            const sin = Math.sin(ang);
-            ctx.beginPath();
-            ctx.moveTo(nx + cos * tickIn, ny + sin * tickIn);
-            ctx.lineTo(nx + cos * tickOut, ny + sin * tickOut);
-            ctx.stroke();
-          }
-        }
-
-        // Numeric shortcut badge (1-9)
-        if (choiceNum <= 9) {
-          const bx = nx + 18;
-          const by = ny - 12;
-          ctx.fillStyle = isQueued ? '#ffe066' : '#0c101c';
-          ctx.strokeStyle = isQueued ? '#0c101c' : '#38e8ff';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(bx, by, 8.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = isQueued ? '#0c101c' : '#eef4ff';
-          ctx.font = '700 10px ui-monospace, Consolas, monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(`${choiceNum}`, bx, by + 0.5);
-        }
-        ctx.restore();
-      }
 
       // Node core circle
       ctx.fillStyle = isOrigin ? '#38e8ff' : isDest ? '#ffe066' : vis ? '#24314f' : '#182033';
@@ -1158,30 +1270,30 @@ export class GreenWaveGame {
     ctx.restore();
 
     // 8. Fog-of-war atmospheric outer darkness vignette & perimeter ring on Lv.3+
-    if (this.level.visibilityRadiusM !== null) {
-      const rPx = this.level.visibilityRadiusM * this.effScale;
+    if (fogRadiusPx !== null) {
+      const rPx = fogRadiusPx;
       const fogGrad = ctx.createRadialGradient(px, py, rPx * 0.72, px, py, rPx * 1.12);
       fogGrad.addColorStop(0, 'rgba(10, 14, 24, 0)');
       fogGrad.addColorStop(1, 'rgba(10, 14, 24, 0.78)');
       ctx.fillStyle = fogGrad;
       ctx.fillRect(0, 0, w, h);
 
-      // Re-draw fogged road skeletons above the radial fog vignette (clipped outside the radar radius)
-      // so fog-of-war roads maintain >= 3:1 contrast without overlapping active visible roads.
-      if (foggedEdges.length > 0) {
+      // Re-draw neutral dotted road skeletons above the radial fog vignette (strictly outside the radar radius)
+      // so fog-of-war roads maintain >= 3:1 contrast without leaking road conditions or overlapping visible roads.
+      if (renderedEdges.length > 0) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(0, 0, w, h);
         ctx.arc(px, py, rPx, 0, Math.PI * 2, true);
         ctx.clip('evenodd');
         ctx.strokeStyle = '#7284a8';
+        ctx.lineWidth = 4;
         ctx.lineCap = 'round';
         ctx.setLineDash([2, 6]);
-        for (const fe of foggedEdges) {
-          ctx.lineWidth = Math.max(3, fe.widthPx * 0.55);
+        for (const item of renderedEdges) {
           ctx.beginPath();
-          ctx.moveTo(fe.ax, fe.ay);
-          ctx.lineTo(fe.bx, fe.by);
+          ctx.moveTo(item.ax, item.ay);
+          ctx.lineTo(item.bx, item.by);
           ctx.stroke();
         }
         ctx.setLineDash([]);
@@ -1200,15 +1312,67 @@ export class GreenWaveGame {
     // 9. Foreground slanted rain streaks & combo radial speed lines (below tactical text/badges)
     this.fx.drawForegroundAtmosphere(ctx, w, h, px, py);
 
-    // 10. Crisp tactical readability pass: speed limit badges, signal countdowns, labels
+    // 10. Post-fog crisp tactical UI pass: choice rings, 1-9 badges, visible speed badges, signal countdowns, labels
+    for (const choice of choices) {
+      const choiceNum = choiceIndexMap.get(choice.toNodeId);
+      if (choiceNum === undefined) continue;
+      const [nx, ny] = this.toScreen(choice.node.x, choice.node.y);
+      const isQueued = this.queuedNextNodeId === choice.toNodeId;
+      const pulse = 18 + Math.sin(this.animTimeSec * 7) * 3;
+
+      ctx.save();
+      ctx.strokeStyle = isQueued ? '#ffe066' : 'rgba(56, 232, 255, 0.95)';
+      ctx.lineWidth = isQueued ? 3.5 : 2.2;
+      ctx.setLineDash(isQueued ? [] : [6, 4]);
+      ctx.beginPath();
+      ctx.arc(nx, ny, pulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (isQueued) {
+        ctx.lineWidth = 2.4;
+        ctx.lineCap = 'round';
+        const tickIn = pulse - 3;
+        const tickOut = pulse + 5;
+        for (let i = 0; i < 4; i++) {
+          const ang = (Math.PI / 2) * i;
+          const cos = Math.cos(ang);
+          const sin = Math.sin(ang);
+          ctx.beginPath();
+          ctx.moveTo(nx + cos * tickIn, ny + sin * tickIn);
+          ctx.lineTo(nx + cos * tickOut, ny + sin * tickOut);
+          ctx.stroke();
+        }
+      }
+
+      // Numeric shortcut badge (1-9)
+      if (choiceNum <= 9) {
+        const bx = nx + 18;
+        const by = ny - 12;
+        ctx.fillStyle = isQueued ? '#ffe066' : '#0c101c';
+        ctx.strokeStyle = isQueued ? '#0c101c' : '#38e8ff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(bx, by, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isQueued ? '#0c101c' : '#eef4ff';
+        ctx.font = '700 10px ui-monospace, Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${choiceNum}`, bx, by + 0.5);
+      }
+      ctx.restore();
+    }
+
     for (const edge of this.level.edges) {
       const a = this.nodeMap.get(edge.from);
       const b = this.nodeMap.get(edge.to);
       if (!a || !b) continue;
       const midWx = (a.x + b.x) * 0.5;
       const midWy = (a.y + b.y) * 0.5;
-      const midVis = this.isVisible(midWx, midWy) || this.isVisible(a.x, a.y) || this.isVisible(b.x, b.y);
-      if (!midVis) continue;
+      // Strict midpoint gating: never leak speed limits or dynamic jam pills outside visibilityRadiusM
+      if (!this.isVisible(midWx, midWy)) continue;
       const [ax, ay] = this.toScreen(a.x, a.y);
       const [bx, by] = this.toScreen(b.x, b.y);
       const mx = (ax + bx) * 0.5;
@@ -1216,10 +1380,8 @@ export class GreenWaveGame {
       const cond = getEffectiveCondition(edge, this.elapsedSec);
       const spec = CONDITION_SPECS[cond];
       const kmh = Math.round(getEffectiveSpeedLimit(edge, this.elapsedSec) * 3.6);
-      const inFogEdge = this.level.visibilityRadiusM !== null && !this.isVisible(midWx, midWy);
 
       ctx.save();
-      if (inFogEdge) ctx.globalAlpha = 0.45;
       ctx.fillStyle = 'rgba(12, 16, 28, 0.88)';
       ctx.fillRect(mx - 22, my - 10, 44, 18);
       ctx.fillStyle = spec.color;
@@ -1228,8 +1390,7 @@ export class GreenWaveGame {
       ctx.textBaseline = 'middle';
       ctx.fillText(`${kmh}`, mx, my - 1);
 
-      const midPointVisible = this.isVisible(midWx, midWy);
-      const jamInfo = midPointVisible ? this.getDynamicJamCountdown(edge, this.elapsedSec) : null;
+      const jamInfo = this.getDynamicJamCountdown(edge, this.elapsedSec);
       if (jamInfo) {
         const pillW = 42;
         const pillH = 18;
@@ -1397,6 +1558,7 @@ export class GreenWaveGame {
     const dt = Math.max(0, Math.min((ts - this.lastTs) / 1000, 0.05));
     this.lastTs = ts;
     this.updatePhysics(dt);
+    this.updateCamera(dt);
     this.animTimeSec += dt;
     const w = this.canvas.clientWidth || 960;
     const h = this.canvas.clientHeight || 540;
